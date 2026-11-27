@@ -39,7 +39,10 @@ export function rotatedBounds(width: number, height: number, rotation: number) {
 }
 
 export type Trace = {
+  /** Largest contour retained for compatibility with existing saved traces. */
   points: Point[];
+  /** All disconnected outer contours belonging to this image. */
+  paths?: Point[][];
   bounds: { x: number; y: number; width: number; height: number };
   sampleScale: number;
 };
@@ -206,38 +209,72 @@ export function traceAlpha(
     if (contracted.length > 0) closedPaths = unionPaths(contracted);
   }
 
-  const outerPath = largestPath(closedPaths);
-  if (!outerPath || outerPath.length < 3) return null;
-  const outer = fromClipperPath(ClipperLib.Clipper.CleanPolygon(outerPath, 0.75), 1);
-  if (outer.length < 3) return null;
-  const xs = outer.map((point) => point.x);
-  const ys = outer.map((point) => point.y);
+  const outerPaths = closedPaths
+    .filter((path) => ClipperLib.Clipper.Orientation(path))
+    .map((path) => fromClipperPath(ClipperLib.Clipper.CleanPolygon(path, 0.75), 1))
+    .filter((path) => path.length >= 3);
+  if (outerPaths.length === 0) return null;
+  const points = outerPaths.reduce((largest, path) =>
+    !largest || Math.abs(polygonArea(path)) > Math.abs(polygonArea(largest)) ? path : largest,
+  null as Point[] | null);
+  if (!points) return null;
+  const allPoints = outerPaths.flat();
+  const xs = allPoints.map((point) => point.x);
+  const ys = allPoints.map((point) => point.y);
   const minX = Math.min(...xs);
   const maxX = Math.max(...xs);
   const minY = Math.min(...ys);
   const maxY = Math.max(...ys);
   return {
-    points: outer,
+    points,
+    paths: outerPaths,
     bounds: { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
     sampleScale: 1,
   };
 }
 
-export function offsetPolygon(points: Point[], distance: number): Point[] {
-  if (points.length < 3) return points;
-  const scaledPath = toClipperPath(points, polygonScale);
-  const simplePaths = ClipperLib.Clipper.SimplifyPolygon(
-    scaledPath,
-    ClipperLib.PolyFillType.pftEvenOdd,
-  );
+export function offsetPolygons(polygons: Point[][], distance: number): Point[][] {
+  const scaledPaths = polygons.filter((path) => path.length >= 3).map((path) => toClipperPath(path, polygonScale));
+  if (scaledPaths.length === 0) return [];
+  const simplePaths = ClipperLib.Clipper.SimplifyPolygons(scaledPaths, ClipperLib.PolyFillType.pftEvenOdd);
   const normalized = unionPaths(simplePaths);
-  if (normalized.length === 0) return points;
+  if (normalized.length === 0) return polygons;
   const offsetPathsResult =
     distance === 0
       ? normalized
       : unionPaths(offsetPaths(normalized, distance * polygonScale));
-  const perimeter = largestPath(offsetPathsResult);
-  return perimeter ? fromClipperPath(ClipperLib.Clipper.CleanPolygon(perimeter, 0.5), polygonScale) : points;
+  return offsetPathsResult
+    .filter((path) => ClipperLib.Clipper.Orientation(path))
+    .map((path) => fromClipperPath(ClipperLib.Clipper.CleanPolygon(path, 0.5), polygonScale))
+    .filter((path) => path.length >= 3);
+}
+
+export function offsetPolygon(points: Point[], distance: number): Point[] {
+  const paths = offsetPolygons([points], distance);
+  return paths.reduce<Point[] | null>(
+    (largest, path) => !largest || Math.abs(polygonArea(path)) > Math.abs(polygonArea(largest)) ? path : largest,
+    null,
+  ) ?? points;
+}
+
+export function convexHull(points: Point[]): Point[] {
+  const sorted = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
+  if (sorted.length <= 2) return sorted;
+  const cross = (origin: Point, a: Point, b: Point) =>
+    (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x);
+  const lower: Point[] = [];
+  for (const point of sorted) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], point) <= 0) lower.pop();
+    lower.push(point);
+  }
+  const upper: Point[] = [];
+  for (const point of [...sorted].reverse()) {
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], point) <= 0) upper.pop();
+    upper.push(point);
+  }
+  lower.pop();
+  upper.pop();
+  return [...lower, ...upper];
 }
 
 export type PackingItem = {
@@ -246,6 +283,7 @@ export type PackingItem = {
   height: number;
   rotation?: number;
   shape?: Point[];
+  shapes?: Point[][];
 };
 
 export function estimateAdditionalCopies(
@@ -331,10 +369,19 @@ function positionsWithin(minimum: number, maximum: number, step: number) {
 }
 
 function packingArea(item: PackingItem) {
+  if (item.shapes?.length) {
+    return item.shapes.reduce((total, shape) => total + Math.abs(polygonArea(shape)), 0);
+  }
   const shape = item.shape && item.shape.length >= 3
     ? item.shape
     : rectanglePolygon({ x: 0, y: 0, width: item.width, height: item.height });
   return Math.abs(polygonArea(shape));
+}
+
+function packingShape(item: PackingItem) {
+  if (item.shape && item.shape.length >= 3) return item.shape;
+  if (item.shapes?.length) return convexHull(item.shapes.flat());
+  return rectanglePolygon({ x: 0, y: 0, width: item.width, height: item.height });
 }
 
 export function packItems(items: PackingItem[], options: PackingOptions) {
@@ -380,9 +427,7 @@ export function packItems(items: PackingItem[], options: PackingOptions) {
     angleDistance: number;
   };
   for (const item of sortedItems) {
-    const shape = item.shape && item.shape.length >= 3
-      ? item.shape
-      : rectanglePolygon({ x: 0, y: 0, width: item.width, height: item.height });
+    const shape = packingShape(item);
     const shapeSignature = JSON.stringify([item.width, item.height, item.rotation ?? 0, shape]);
     if (failedShapeSignatures.has(shapeSignature)) {
       failed ??= item;

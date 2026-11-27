@@ -31,9 +31,11 @@ import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { packWithSvgNest } from "./svgnest-packer";
+import { packWithPlanck, setPlanckCollisionDebug, setPlanckFixedSticker, stopPlanckSimulation } from "./planck-packer";
 import {
   estimateAdditionalCopies as estimateCopyCount,
-  offsetPolygon,
+  convexHull,
+  offsetPolygons,
   polygonBoundsArea,
   rotatedBounds,
   traceAlpha,
@@ -125,6 +127,7 @@ const undoHistory = ref<Placement[][]>([]);
 const redoHistory = ref<Placement[][]>([]);
 const gesturePlacementSnapshot = ref<Placement[] | null>(null);
 const selectedPlacementId = ref<string | null>(null);
+const copyCountDrafts = ref<Record<string, string>>({});
 const copiedPlacement = ref<Placement | null>(null);
 const contextMenu = ref<{ x: number; y: number } | null>(null);
 const contextMenuElement = ref<HTMLDivElement | null>(null);
@@ -150,6 +153,10 @@ const offset = ref(2);
 const svgnestRotations = ref(72);
 const svgnestExploreConcave = ref(true);
 const svgnestCurveTolerance = ref(0.3);
+const nestingEngine = ref<"svgnest" | "planck">("svgnest");
+const canvasMotion = ref({ rotation: 0, x: 0, y: 0 });
+const showPlanckCollisions = ref(true);
+const physicsCollisionPolygons = ref<Array<{ id: string; points: Point[]; radius: number; kind: "sticker" | "container" | "registration" }>>([]);
 const aspectLocked = ref(true);
 const gesture = ref<Gesture | null>(null);
 const zoom = ref(1);
@@ -230,13 +237,38 @@ const zoomPercent = computed(() => `${Math.round(zoom.value * 100)}%`);
 const sheetTransform = computed(
   () => `translate(${panX.value}px, ${panY.value}px) scale(${zoom.value})`,
 );
+const canvasPhysicsTransform = computed(() =>
+  `translate(${(canvasMotion.value.x / sheet.value.width) * 100}%, ${(canvasMotion.value.y / sheet.value.height) * 100}%) rotate(${canvasMotion.value.rotation}deg)`,
+);
 
 watch(sheet, (size) => {
   placements.value = placements.value.map((placement) => ({
     ...placement,
     ...clampPlacementPosition(placement, placement.x, placement.y, size),
   }));
+  refreshPlanckSimulation();
 });
+watch(selectedPlacementId, (id) => {
+  const selected = placements.value.find((placement) => placement.id === id);
+  setPlanckFixedSticker(
+    id,
+    selected ? selected.x + selected.width / 2 : undefined,
+    selected ? selected.y + selected.height / 2 : undefined,
+    selected?.rotation,
+  );
+});
+watch(nestingEngine, (engine) => {
+  if (engine !== "planck") {
+    stopPlanckSimulation();
+    setPlanckCollisionDebug(false);
+    physicsCollisionPolygons.value = [];
+    canvasMotion.value = { rotation: 0, x: 0, y: 0 };
+    return;
+  }
+  setPlanckCollisionDebug(showPlanckCollisions.value);
+  void startPlanckSimulation(placements.value, false);
+});
+watch(showPlanckCollisions, setPlanckCollisionDebug);
 
 onMounted(() => {
   window.addEventListener("keydown", handleKeyboard);
@@ -245,6 +277,8 @@ onMounted(() => {
   window.addEventListener("pointerdown", handleOutsidePointerDown, true);
 });
 onBeforeUnmount(() => {
+  stopPlanckSimulation();
+  setPlanckCollisionDebug(false);
   if (traceTimer !== null) window.clearTimeout(traceTimer);
   window.removeEventListener("keydown", handleKeyboard);
   window.removeEventListener("keyup", handleKeyUp);
@@ -264,6 +298,10 @@ function formatExportSize(mm: number, currentUnit: Unit) {
 function pathFor(points: Point[]) {
   if (points.length === 0) return "";
   return `M ${points.map((point) => `${point.x.toFixed(3)} ${point.y.toFixed(3)}`).join(" L ")} Z`;
+}
+
+function svgPoints(points: Point[]) {
+  return points.map((point) => `${point.x.toFixed(3)},${point.y.toFixed(3)}`).join(" ");
 }
 
 function artworkBounds(placement: Placement) {
@@ -326,27 +364,28 @@ function traceGeometry(placement: Placement, asset: StickerAsset) {
   const bounds = artworkBounds(placement);
   const scaleX = bounds.width / asset.naturalWidth / asset.sampleScale;
   const scaleY = bounds.height / asset.naturalHeight / asset.sampleScale;
-  const scaled = asset.trace.points.map((point) => ({
+  const tracePaths = asset.trace.paths?.length ? asset.trace.paths : [asset.trace.points];
+  const scaled = tracePaths.map((path) => path.map((point) => ({
     x: point.x * scaleX,
     y: point.y * scaleY,
-  }));
-  return { cutline: offsetPolygon(scaled, offset.value) };
+  })));
+  return { cutlines: offsetPolygons(scaled, offset.value) };
 }
 
-function packingShape(placement: Placement, asset: StickerAsset) {
+function packingShapes(placement: Placement, asset: StickerAsset) {
   const geometry = traceGeometry(placement, asset);
   if (!geometry) return undefined;
-  return geometry.cutline.map((point) => ({
+  return geometry.cutlines.map((path) => path.map((point) => ({
     x: placement.flipX ? placement.width - point.x : point.x,
     y: placement.flipY ? placement.height - point.y : point.y,
-  }));
+  })));
 }
 
 function packingFootprintArea(placement: Placement) {
   const asset = assets.value.find((item) => item.id === placement.assetId);
-  const shape = asset ? packingShape(placement, asset) : undefined;
-  return shape && shape.length >= 3
-    ? polygonBoundsArea(shape)
+  const shapes = asset ? packingShapes(placement, asset) : undefined;
+  return shapes?.length
+    ? shapes.reduce((total, shape) => total + polygonBoundsArea(shape), 0)
     : placement.width * placement.height;
 }
 
@@ -738,10 +777,20 @@ function updatePlacement(id: string, patch: Partial<Placement>, recordUndo = tru
   const width = patch.width ?? source.width;
   const height = patch.height ?? source.height;
   const sizeChanged = width !== source.width || height !== source.height;
+  const flipXChanged = patch.flipX !== undefined && patch.flipX !== source.flipX;
+  const flipYChanged = patch.flipY !== undefined && patch.flipY !== source.flipY;
+  const sharedShapeChanged = sizeChanged || flipXChanged || flipYChanged;
+  const shapeChanged = sharedShapeChanged;
   const next = placements.value.map((placement) => {
     if (placement.id === id) return { ...placement, ...patch };
-    if (sizeChanged && placement.assetId === source.assetId) {
-      const resized = { ...placement, width, height };
+    if (sharedShapeChanged && placement.assetId === source.assetId) {
+      const resized = {
+        ...placement,
+        ...(sizeChanged ? { width, height } : {}),
+        ...(flipXChanged ? { flipX: patch.flipX } : {}),
+        ...(flipYChanged ? { flipY: patch.flipY } : {}),
+      };
+      if (!sizeChanged) return resized;
       const position = clampPlacementPosition(
         resized,
         placement.x + (placement.width - width) / 2,
@@ -752,6 +801,11 @@ function updatePlacement(id: string, patch: Partial<Placement>, recordUndo = tru
     return placement;
   });
   setPlacements(next, recordUndo);
+  if (id === selectedPlacementId.value) {
+    const updated = next.find((placement) => placement.id === id);
+    if (updated) setPlanckFixedSticker(id, updated.x + updated.width / 2, updated.y + updated.height / 2, updated.rotation);
+  }
+  if (shapeChanged && gesture.value?.kind !== "resize") refreshPlanckSimulation();
 }
 
 function setSelectedDimension(dimension: "width" | "height", value: string | number) {
@@ -902,6 +956,14 @@ function transformFor(placement: Placement) {
 function canvasPoint(event: PointerEvent): Point | null {
   const element = sheetSvg.value;
   if (!element) return null;
+  const screenMatrix = element.getScreenCTM();
+  if (screenMatrix) {
+    const point = element.createSVGPoint();
+    point.x = event.clientX;
+    point.y = event.clientY;
+    const localPoint = point.matrixTransform(screenMatrix.inverse());
+    return { x: localPoint.x, y: localPoint.y };
+  }
   const bounds = element.getBoundingClientRect();
   if (bounds.width === 0 || bounds.height === 0) return null;
   return {
@@ -1139,6 +1201,7 @@ function moveGesture(event: PointerEvent) {
 
 function finishGesture(event: PointerEvent) {
   if (gesture.value?.pointerId !== event.pointerId) return;
+  const finishedKind = gesture.value.kind;
   if (gesturePlacementSnapshot.value) {
     if (!placementsMatch(gesturePlacementSnapshot.value, placements.value)) {
       pushUndoSnapshot(gesturePlacementSnapshot.value);
@@ -1146,6 +1209,7 @@ function finishGesture(event: PointerEvent) {
     gesturePlacementSnapshot.value = null;
   }
   gesture.value = null;
+  if (finishedKind === "resize") refreshPlanckSimulation();
 }
 
 function clearSelection() {
@@ -1186,6 +1250,72 @@ function packingSettingsKey(options: PackingOptions) {
   });
 }
 
+function planckItemsFor(items: Placement[]) {
+  return items.map((placement) => {
+    const asset = assets.value.find((item) => item.id === placement.assetId);
+    return {
+      id: placement.id,
+      width: placement.width,
+      height: placement.height,
+      rotation: placement.rotation,
+      centerX: placement.x + placement.width / 2,
+      centerY: placement.y + placement.height / 2,
+      shapes: asset ? packingShapes(placement, asset) : undefined,
+    };
+  });
+}
+
+function startPlanckSimulation(items: Placement[], runSequence: boolean) {
+  const options: PackingOptions = {
+    sheetWidth: sheet.value.width,
+    sheetHeight: sheet.value.height,
+    margin: marginMm,
+    registrationEnabled: registrationEnabled.value,
+    registrationInset: registrationInset.value,
+    registrationLength: registrationLength.value,
+    registrationSafety: 4,
+  };
+  const initialContainerRotation = runSequence ? 0 : canvasMotion.value.rotation;
+  canvasMotion.value = { rotation: initialContainerRotation, x: 0, y: 0 };
+  let lastPublishedState: Array<{ id: string; centerX: number; centerY: number; rotation: number }> | null = null;
+  let lastPlacementUpdateAt = -Infinity;
+  return packWithPlanck(planckItemsFor(items), {
+    ...options,
+    fixedId: selectedPlacementId.value,
+    runSequence,
+    initialContainerRotation,
+    onFrame: (state, motion, collisionPolygons, frameTime) => {
+      if (motion.rotation !== canvasMotion.value.rotation || motion.x !== canvasMotion.value.x || motion.y !== canvasMotion.value.y) {
+        canvasMotion.value = motion;
+      }
+      if (collisionPolygons !== physicsCollisionPolygons.value) {
+        physicsCollisionPolygons.value = collisionPolygons;
+      }
+      if (state === lastPublishedState) return;
+      if (frameTime - lastPlacementUpdateAt < 1000 / 30) return;
+      lastPlacementUpdateAt = frameTime;
+      lastPublishedState = state;
+      const positions = new Map(state.map((item) => [item.id, item]));
+      const currentPlacements = placements.value;
+      placements.value = currentPlacements.map((placement) => {
+        const result = positions.get(placement.id);
+        if (!result) return placement;
+        return {
+          ...placement,
+          x: result.centerX - placement.width / 2,
+          y: result.centerY - placement.height / 2,
+          rotation: result.rotation,
+        };
+      });
+    },
+  });
+}
+
+function refreshPlanckSimulation() {
+  if (nestingEngine.value !== "planck" || packing.value) return;
+  void startPlanckSimulation(placements.value, false);
+}
+
 async function arrangePlacements(items: Placement[]) {
   if (packing.value) throw new Error("A nesting operation is already in progress.");
   const options: PackingOptions = {
@@ -1202,20 +1332,40 @@ async function arrangePlacements(items: Placement[]) {
   };
   const packingItems = items.map((placement) => {
     const asset = assets.value.find((item) => item.id === placement.assetId);
+    const shapes = asset ? packingShapes(placement, asset) : undefined;
     return {
       id: placement.id,
       width: placement.width,
       height: placement.height,
       rotation: placement.rotation,
-      shape: asset ? packingShape(placement, asset) : undefined,
+      shape: shapes?.length === 1 ? shapes[0] : shapes?.length ? convexHull(shapes.flat()) : undefined,
+      shapes,
     };
   });
   const placementsAtStart = copyPlacements(placements.value);
   const settingsAtStart = packingSettingsKey(options);
   packing.value = true;
   nestingCount.value = items.length;
-  message.value = `Nesting ${items.length} placements…`;
+  message.value = nestingEngine.value === "planck"
+    ? "Planck simulation: rotating and shaking the sheet…"
+    : `Nesting ${items.length} placements…`;
   try {
+    if (nestingEngine.value === "planck") {
+      const original = copyPlacements(placements.value);
+      pushUndoSnapshot(original);
+      const packed = await startPlanckSimulation(items, true);
+      const packedById = new Map(packed.placed.map((item) => [item.id, item] as const));
+      const arranged = items.map((placement) => {
+        const result = packedById.get(placement.id);
+        return result ? {
+          ...placement,
+          x: result.centerX - placement.width / 2,
+          y: result.centerY - placement.height / 2,
+          rotation: result.rotation,
+        } : placement;
+      });
+      return { placements: arranged, placedIds: new Set(items.map((placement) => placement.id)), failed: packed.failed };
+    }
     const packed = await packWithSvgNest(packingItems, options);
     if (
       !placementsMatch(placementsAtStart, placements.value) ||
@@ -1247,6 +1397,23 @@ async function arrangeAdditions(additions: Placement[]): Promise<{
   existingFit: boolean;
 }> {
   const originals = placements.value;
+  if (nestingEngine.value === "planck") {
+    const additionsAtCenter = additions.map((placement) => {
+      const safeX = Math.max(marginMm + placement.width / 2, Math.min(sheet.value.width - marginMm - placement.width / 2, sheet.value.width / 2));
+      const safeY = Math.max(marginMm + placement.height / 2, Math.min(sheet.value.height - marginMm - placement.height / 2, sheet.value.height / 2));
+      const spreadX = Math.max(0, Math.min(sheet.value.width * 0.2, safeX - marginMm - placement.width / 2, sheet.value.width - marginMm - placement.width / 2 - safeX));
+      const spreadY = Math.max(0, Math.min(sheet.value.height * 0.2, safeY - marginMm - placement.height / 2, sheet.value.height - marginMm - placement.height / 2 - safeY));
+      return {
+        ...placement,
+        x: safeX + (Math.random() * 2 - 1) * spreadX - placement.width / 2,
+        y: safeY + (Math.random() * 2 - 1) * spreadY - placement.height / 2,
+      };
+    });
+    const combined = [...originals, ...additionsAtCenter];
+    setPlacements(combined);
+    await startPlanckSimulation(combined, false);
+    return { placements: placements.value, added: additionsAtCenter, existingFit: true };
+  }
   const arrangement = await arrangePlacements([...originals, ...additions]);
   const existingFit = originals.every((placement) => arrangement.placedIds.has(placement.id));
   const placedCopies = additions.filter((copy) => arrangement.placedIds.has(copy.id));
@@ -1459,6 +1626,7 @@ function deleteSelected() {
   if (!selectedPlacementId.value) return;
   setPlacements(placements.value.filter((placement) => placement.id !== selectedPlacementId.value));
   selectedPlacementId.value = null;
+  refreshPlanckSimulation();
 }
 
 function selectCopies(assetId: string) {
@@ -1474,6 +1642,7 @@ function deleteCopies(assetId: string) {
   if (selectedPlacementId.value && removedIds.has(selectedPlacementId.value)) {
     selectedPlacementId.value = null;
   }
+  refreshPlanckSimulation();
 }
 
 async function updateCopiesCount(assetId: string, count: number) {
@@ -1488,6 +1657,7 @@ async function updateCopiesCount(assetId: string, count: number) {
     if (selectedPlacementId.value && removedIds.has(selectedPlacementId.value)) {
       selectedPlacementId.value = keepIds.values().next().value ?? null;
     }
+    refreshPlanckSimulation();
     message.value = `Reduced this image to ${count} ${count === 1 ? "copy" : "copies"}.`;
     return;
   }
@@ -1525,21 +1695,26 @@ function handleCopyCountChange(assetId: string, event: Event) {
   if (!Number.isInteger(count) || count < 1 || count > 999) {
     const actualCount = placements.value.filter((placement) => placement.assetId === assetId).length;
     input.value = String(actualCount);
+    delete copyCountDrafts.value[assetId];
     message.value = "Choose a whole number between 1 and 999 copies.";
     return;
   }
   void updateCopiesCount(assetId, count).finally(() => {
     if (input.isConnected) {
-      input.value = String(placements.value.filter((placement) => placement.assetId === assetId).length);
+      const actualCount = String(placements.value.filter((placement) => placement.assetId === assetId).length);
+      input.value = actualCount;
+      copyCountDrafts.value[assetId] = actualCount;
     }
   });
 }
 
+function handleCopyCountInput(assetId: string, event: Event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement)) return;
+  copyCountDrafts.value[assetId] = input.value;
+}
+
 function handleKeyboard(event: KeyboardEvent) {
-  if (packing.value) {
-    event.preventDefault();
-    return;
-  }
   if (event.key === "Escape" && contextMenu.value) {
     event.preventDefault();
     closeContextMenu();
@@ -1547,6 +1722,10 @@ function handleKeyboard(event: KeyboardEvent) {
   }
   const target = event.target;
   if (target instanceof HTMLElement && ["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName)) return;
+  if (packing.value) {
+    event.preventDefault();
+    return;
+  }
   const modifier = event.ctrlKey || event.metaKey;
   const key = event.key.toLowerCase();
   if (modifier && key === "z") {
@@ -1576,7 +1755,7 @@ function handleKeyboard(event: KeyboardEvent) {
   } else if (modifier && key === "d") {
     event.preventDefault();
     duplicateSelected();
-  } else if (event.key === "Delete" || event.key === "Backspace") {
+  } else if (event.key === "Delete" || event.key === "Backspace" || event.code === "Delete") {
     event.preventDefault();
     deleteSelected();
   } else if (selectedPlacement.value && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) {
@@ -1960,8 +2139,11 @@ function closeExportGuide() {
                 min="1"
                 max="999"
                 step="1"
-                :value="item.copies.length"
+                :value="copyCountDrafts[item.asset.id] ?? String(item.copies.length)"
                 @click.stop
+                @keydown.stop
+                @focus="copyCountDrafts[item.asset.id] = String(item.copies.length)"
+                @input="handleCopyCountInput(item.asset.id, $event)"
                 @change="handleCopyCountChange(item.asset.id, $event)"
               />
               <span class="copies-label">copies</span>
@@ -2013,7 +2195,7 @@ function closeExportGuide() {
               <UploadIcon :size="14" /> Import
             </Button>
             <Button class="button-primary" :disabled="busy || packing || placements.length === 0 || !allImagesTraced" @click="runNesting">
-              <SparklesIcon :size="14" /> {{ packing ? "Nesting…" : "Auto arrange" }}
+              <SparklesIcon :size="14" /> {{ packing ? (nestingEngine === "planck" ? "Simulating…" : "Nesting…") : "Auto arrange" }}
             </Button>
           </div>
         </div>
@@ -2023,7 +2205,7 @@ function closeExportGuide() {
           </div>
           <div
             class="sheet-holder"
-            :class="{ 'is-panning': spaceDown || gesture?.kind === 'pan' }"
+            :class="{ 'is-panning': spaceDown || gesture?.kind === 'pan', 'is-simulating': packing && nestingEngine === 'planck' }"
             @pointerdown="handleCanvasPointerDown"
             @wheel.prevent="zoomAtPointer"
           >
@@ -2034,6 +2216,7 @@ function closeExportGuide() {
                 :width="sheet.width"
                 :height="sheet.height"
                 :viewBox="`0 0 ${sheet.width} ${sheet.height}`"
+                :style="{ transform: canvasPhysicsTransform, transformOrigin: 'center center' }"
                 role="img"
                 :aria-label="`${paper} sticker sheet preview`"
                 @pointermove="moveGesture"
@@ -2103,7 +2286,7 @@ function closeExportGuide() {
                     />
                     <path
                       v-if="placement.geometry"
-                      :d="pathFor(placement.geometry.cutline.map((point) => ({ x: point.x + placement.artwork.x, y: point.y + placement.artwork.y })))"
+                      :d="placement.geometry.cutlines.map((cutline) => pathFor(cutline.map((point) => ({ x: point.x + placement.artwork.x, y: point.y + placement.artwork.y })))).join(' ')"
                       fill="none"
                       stroke="#f04464"
                       stroke-width="0.28"
@@ -2173,6 +2356,16 @@ function closeExportGuide() {
                   </g>
                 </template>
               </g>
+              <polygon
+                v-for="(fixture, index) in physicsCollisionPolygons"
+                :key="`physics-fixture-${fixture.id}-${index}`"
+                :points="svgPoints(fixture.points)"
+                :fill="fixture.kind === 'container' ? '#f59e0b18' : fixture.kind === 'registration' ? '#8b5cf622' : '#13b8d422'"
+                :stroke="fixture.kind === 'container' ? '#e38b12' : fixture.kind === 'registration' ? '#7c3aed' : '#058ca5'"
+                :stroke-width="fixture.radius * 2"
+                stroke-linejoin="round"
+                pointer-events="none"
+              />
               <path
                 v-for="(zone, index) in registrationEnabled ? registrationZones : []"
                 :key="`mark-${index}`"
@@ -2335,8 +2528,26 @@ function closeExportGuide() {
 
         <section class="settings-section">
           <p class="section-title"><LayersIcon :size="13" /> Arrangement</p>
-          <p class="helper-text">Auto arrange nests traced cutline shapes and keeps the corner reservations clear.</p>
-          <details class="advanced-settings">
+          <p class="helper-text">Choose how traced sticker shapes are arranged on the sheet.</p>
+          <label class="field">
+            <span>Nesting engine</span>
+            <NativeSelect v-model="nestingEngine" class="field-select" :disabled="packing">
+              <option value="svgnest">Classic · SVGNest</option>
+              <option value="planck">Experiment · Planck.js physics</option>
+            </NativeSelect>
+          </label>
+          <p v-if="nestingEngine === 'planck'" class="helper-text">Stickers fall and settle under gravity. Auto arrange turns the paper halfway, then keeps applying short, fast horizontal and vertical shake bursts; the selected sticker stays fixed for editing.</p>
+          <div v-if="nestingEngine === 'planck'" class="toggle-row">
+            <span class="toggle-copy">
+              <strong>Show collision fixtures</strong>
+              <small>Overlay the convex shapes Planck collides with.</small>
+            </span>
+            <Switch
+              :model-value="showPlanckCollisions"
+              @update:model-value="showPlanckCollisions = $event"
+            />
+          </div>
+          <details v-else class="advanced-settings">
             <summary>Advanced SVGNest settings</summary>
             <label class="field">
               <span>Part rotations</span>
@@ -2381,7 +2592,7 @@ function closeExportGuide() {
         <div class="settings-footer">
           <div class="summary-line"><span><ImageIcon :size="13" /> Images on sheet</span><strong>{{ placements.length }}</strong></div>
           <Button class="button-primary full-width" :disabled="busy || packing || placements.length === 0 || !allImagesTraced" @click="runNesting">
-            <SparklesIcon :size="15" /> {{ packing ? "Nesting…" : "Auto arrange" }}
+            <SparklesIcon :size="15" /> {{ packing ? (nestingEngine === "planck" ? "Simulating…" : "Nesting…") : "Auto arrange" }}
           </Button>
           <Button variant="outline" class="full-width" :disabled="busy || packing || exporting || placements.length === 0" @click="exportPng">
             <DownloadIcon :size="15" /> {{ exporting ? "Exporting…" : "Export PNG" }}
@@ -2531,7 +2742,7 @@ function closeExportGuide() {
       </form>
     </dialog>
     <div
-      v-if="packing"
+      v-if="packing && nestingEngine === 'svgnest'"
       class="nesting-overlay"
       role="dialog"
       aria-modal="true"
