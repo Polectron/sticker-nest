@@ -1,30 +1,58 @@
 # Sticker Nest
 
-A browser-based sticker sheet editor. Import transparent PNG artwork, trace the visible silhouette, choose a physical sticker size, arrange copies on a paper sheet, and export a transparent PNG for printing.
+Want to make the most of yout sticker paper? Sticker Nest helps you optimizer sticker layouts so you can fit more stickers on a sheet and reduce wasted space.
 
-Built with Vue 3, TypeScript, Vite, Tailwind CSS, and shadcn-vue. shadcn-vue components are generated locally in `src/components/ui` so they can be customized alongside the editor.
+**Turn your PNG artwork into print-ready sticker sheets.**
 
-## Run locally
+Sticker Nest is a simple, browser-based tool for arranging your sticker designs on a sheet of paper. Add your artwork, choose the size of your stickers, and let Sticker Nest find a layout that makes good use of the available space.
+
+[**Open Sticker Nest**](https://polectron.github.io/sticker-nest/)
+
+## How it works
+
+1. **Add your designs** – Import your sticker artwork as transparent PNG images.
+2. **Choose your paper** – Select a paper size and orientation that matches the sheet you'll print on.
+3. **Set your sticker size** – Adjust the width and height of your designs to match the physical stickers you want to make.
+4. **Arrange your sheet** – Move and rotate stickers yourself, or use Auto Arrange to make the most of the available space. You can also add more copies of a design or fill the remaining space.
+5. **Export and print** – Download your finished sheet as a transparent PNG, ready to take into your printing or cutting workflow.
+
+## Features
+
+- **Automatic layout:** Arrange stickers efficiently to fit as many as possible on a sheet.
+- **Flexible paper sizes:** Choose A3, A4, Legal, or Letter paper, in portrait or landscape.
+- **Accurate sizing:** Work in millimetres, centimetres, or inches so your stickers come out at the size you expect.
+- **Easy editing:** Move, resize, rotate, flip, duplicate, and remove stickers directly on the sheet.
+- **Multiple copies:** Set how many of each design you need, or quickly fill the remaining space with more copies.
+- **Cutline settings:** Adjust the outline around your artwork to control the space between stickers.
+- **Print-friendly export:** Export at 300 DPI with a transparent background. The exported image contains your artwork, not the editing guides or registration marks.
+
+## A few things to know
+
+- Sticker Nest was designed with Shilouette Studio in mind, so the workflow might not be ideas for otther plotter programs.
+- Sticker Nest is designes to work with **transparent PNG images**.
+- The exported PNG is sized for the selected paper format. Some cutting programs remove transparent margins when importing an image, so check the visible artwork dimensions shown after export before setting up your cut.
+
+## Try it out
+
+You can use Sticker Nest directly in your browser – there's no need to install anything.
+
+[**Launch Sticker Nest**](https://polectron.github.io/sticker-nest/)
+
+---
+
+## Run it locally
+
+Want to run the project on your own computer or contribute? You'll need Node.js and npm.
 
 ```sh
 npm install
 npm run dev
 ```
 
-Check the production build with `npm run build`.
+To create a production build:
 
-## First-version behavior
+```sh
+npm run build
+```
 
-- Paper presets: A3, A4, Legal, and Letter, in portrait or landscape.
-- Measurements can be displayed in millimetres, centimetres, or inches. Geometry is stored in millimetres.
-- Imported PNGs are traced automatically and added as one copy at 50 mm wide with the aspect ratio preserved. Change a selected sticker's width or height in the editor, or adjust its copy count in the Copies panel; copies of the same image share a size. If the packer cannot place an import, a dialog lists its dimensions and explains the likely layout issue. Global alpha-threshold and cutline-offset settings apply to every image; the default cutline offset is 2 mm.
-- The Copies panel groups placements by source image. Edit a count to nest more or remove extra copies, or delete the whole group with its trash button. Duplicate, paste, and Fill remaining space update the same group counts.
-- Select an image on the canvas to drag it, resize from its handles, change its dimensions, rotate it with the angle field or canvas handle, flip it, or delete it. Right-click a sticker to mirror it, rotate it by 90 degrees, duplicate a chosen number of copies, or fill the remaining sheet space with copies.
-- Copy and paste selected stickers with Ctrl/Cmd+C and Ctrl/Cmd+V. Paste and duplicate repack the current sheet with the requested copies, moving existing stickers only when all existing stickers still fit; any copies that do not fit are reported in the status bar.
-- Undo and redo sticker edits with the toolbar buttons, Ctrl/Cmd+Z and Ctrl/Cmd+Y; Ctrl/Cmd+Shift+Z also redoes.
-- Global alpha threshold and cutline offset controls live in the document panel. Changing the threshold retraces all loaded images; changing the offset updates every cutline.
-- Four corner registration marks reserve hatched no-go areas for the packer. Defaults are 20 mm mark length and 15.88 mm inset; length can be set from 5–20 mm and inset from 10–84 mm.
-- Auto arrange can use classic SVGNest packing or the experimental Planck.js physics simulation. In Planck mode, unselected stickers continuously fall and settle at the sheet bottom; the selected sticker is held still for editing. Only pressing Auto arrange runs the visible paper through three cycles of two rotations, five seconds of horizontal shaking, and five seconds of vertical shaking. New stickers spawn at randomized positions near the sheet center and enter the live physics simulation without triggering auto arrange. Concave cutlines are decomposed into convex Planck fixtures with poly-decomp-es; the collision-fixture overlay can show those pieces. SVGNest keeps its advanced rotation, concavity, and curve-tolerance settings. Fill remaining space estimates a conservative batch of the selected sticker from usable sheet area after margins, registration reservations, and existing cutline bounding boxes. Packing failures and partial fits are explained in a dialog.
-- PNG export renders the artwork at 300 DPI on a transparent paper-sized canvas, without cutlines or registration marks. After export, a dialog shows the artwork's visible-pixel bounds in the selected unit; use those dimensions in Silhouette because it trims transparent margins on import.
-
-This is an early prototype. Tracing uses the largest connected silhouette. SVGNest is a heuristic optimizer, not a guarantee of a globally optimal layout; its concave-area mode may take longer to converge.
+Sticker Nest is an early-stage project, so some features and layout results may still be refined.
