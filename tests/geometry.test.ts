@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  estimateAdditionalCopies,
   offsetPolygon,
   packItems,
+  polygonBoundsArea,
   rotatedBounds,
   traceAlpha,
   type Point,
@@ -73,6 +75,27 @@ test("offsetPolygon cleans concave offsets into one non-crossing outer loop", ()
   assertSimpleLoop(outline);
   assert.ok(Math.min(...outline.map((point) => point.x)) < 0);
   assert.ok(Math.max(...outline.map((point) => point.x)) > 30);
+});
+
+test("polygonBoundsArea uses the full packing footprint for concave shapes", () => {
+  const concave = [
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+    { x: 100, y: 10 },
+    { x: 10, y: 10 },
+    { x: 10, y: 100 },
+    { x: 0, y: 100 },
+  ];
+
+  assert.equal(polygonBoundsArea(concave), 10_000);
+});
+
+test("estimateAdditionalCopies subtracts mixed existing footprints and rounds down", () => {
+  const existingFootprints = Array.from({ length: 16 }, (_, index) =>
+    index < 8 ? 2_000 : 3_200,
+  );
+
+  assert.equal(estimateAdditionalCopies(52_000, existingFootprints, 2_500), 4);
 });
 
 test("packItems rotates an item by 90 degrees when needed to fit", () => {

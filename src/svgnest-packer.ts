@@ -8,26 +8,7 @@ import {
   type Point,
 } from "./geometry";
 
-const maximumSearchTimeMs = 5000;
-const improvementWaitMs = 1500;
-const maximumDebugTrials = 40;
-
-export type NestDebugTrial = {
-  sequence: number;
-  efficiency: number;
-  placedCount: number;
-  totalCount: number;
-  placed: PackedItem[];
-};
-
-export type NestDebugSnapshot = {
-  sheetWidth: number;
-  sheetHeight: number;
-  bin: Point[];
-  items: PackingItem[];
-  trialCount: number;
-  trials: NestDebugTrial[];
-};
+const maximumSearchTimeMs = 30000;
 
 function polygonPoints(points: Point[]) {
   return points.map((point) => `${point.x.toFixed(4)},${point.y.toFixed(4)}`).join(" ");
@@ -71,7 +52,12 @@ function makeBinPolygon(options: PackingOptions) {
   ];
 }
 
-function extractPlacedItems(svg: SVGElement, items: PackingItem[], options: PackingOptions) {
+function extractPlacedItems(
+  svg: SVGElement,
+  items: PackingItem[],
+  options: PackingOptions,
+  inputOffsets: Point[],
+) {
   const placed: PackedItem[] = [];
 
   for (const group of Array.from(svg.querySelectorAll(":scope > g"))) {
@@ -82,7 +68,8 @@ function extractPlacedItems(svg: SVGElement, items: PackingItem[], options: Pack
     const rotate = transform.match(/rotate\(\s*([-+\d.eE]+)/);
     if (!matchId || !translate || !rotate) continue;
 
-    const item = items[Number(matchId[1])];
+    const itemIndex = Number(matchId[1]);
+    const item = items[itemIndex];
     if (!item) continue;
     const rotation = Number(rotate[1]);
     const radians = (rotation * Math.PI) / 180;
@@ -90,8 +77,11 @@ function extractPlacedItems(svg: SVGElement, items: PackingItem[], options: Pack
     const centerY = item.height / 2;
     const rotatedCenterX = centerX * Math.cos(radians) - centerY * Math.sin(radians);
     const rotatedCenterY = centerX * Math.sin(radians) + centerY * Math.cos(radians);
-    const x = Number(translate[1]) + options.margin - centerX + rotatedCenterX;
-    const y = Number(translate[2]) + options.margin - centerY + rotatedCenterY;
+    const inputOffset = inputOffsets[itemIndex];
+    const rotatedOffsetX = inputOffset.x * Math.cos(radians) - inputOffset.y * Math.sin(radians);
+    const rotatedOffsetY = inputOffset.x * Math.sin(radians) + inputOffset.y * Math.cos(radians);
+    const x = Number(translate[1]) + rotatedOffsetX + options.margin - centerX + rotatedCenterX;
+    const y = Number(translate[2]) + rotatedOffsetY + options.margin - centerY + rotatedCenterY;
     const bounds = rotatedBounds(item.width, item.height, rotation);
 
     placed.push({
@@ -112,7 +102,6 @@ function extractPlacedItems(svg: SVGElement, items: PackingItem[], options: Pack
 export async function packWithSvgNest(
   items: PackingItem[],
   options: PackingOptions,
-  onDebug?: (snapshot: NestDebugSnapshot) => void,
 ) {
   const reservedExtent =
     options.registrationInset + options.registrationLength + options.registrationSafety;
@@ -124,23 +113,8 @@ export async function packWithSvgNest(
   }
 
   const bin = makeBinPolygon(options);
-  const debugBin = bin.map((point) => ({ ...point }));
-  const debugItems = items.map((item) => ({
-    ...item,
-    shape: item.shape?.map((point) => ({ ...point })),
-  }));
-  const debugTrials: NestDebugTrial[] = [];
-  let debugTrialCount = 0;
-  const publishDebug = () => {
-    onDebug?.({
-      sheetWidth: options.sheetWidth,
-      sheetHeight: options.sheetHeight,
-      bin: debugBin,
-      items: debugItems,
-      trialCount: debugTrialCount,
-      trials: [...debugTrials],
-    });
-  };
+  const inputOffsets: Point[] = [];
+  let nextInputX = 0;
   const parts = items.map((item, index) => {
     const shape = item.shape && item.shape.length >= 3
       ? item.shape
@@ -150,7 +124,18 @@ export async function packWithSvgNest(
           { x: item.width, y: item.height },
           { x: 0, y: item.height },
         ];
-    return `<polygon id="sticker-part-${index}" points="${polygonPoints(shape)}"/>`;
+    const minX = Math.min(...shape.map((point) => point.x));
+    const maxX = Math.max(...shape.map((point) => point.x));
+    const minY = Math.min(...shape.map((point) => point.y));
+    // SVGNest treats contained input polygons as holes, so keep independent stickers disjoint.
+    const offset = { x: nextInputX - minX, y: -minY };
+    inputOffsets.push(offset);
+    nextInputX += maxX - minX + 1;
+    const separatedShape = shape.map((point) => ({
+      x: point.x + offset.x,
+      y: point.y + offset.y,
+    }));
+    return `<polygon id="sticker-part-${index}" points="${polygonPoints(separatedShape)}"/>`;
   }).join("");
   const svgString =
     `<svg xmlns="http://www.w3.org/2000/svg" width="${options.sheetWidth}" height="${options.sheetHeight}" viewBox="0 0 ${options.sheetWidth} ${options.sheetHeight}">` +
@@ -163,11 +148,12 @@ export async function packWithSvgNest(
   }
 
   nest.config({
-    rotations: Math.round(360 / (options.rotationStepDegrees ?? 5)),
-    populationSize: 8,
+    rotations: options.rotations ?? Math.round(360 / (options.rotationStepDegrees ?? 5)),
+    exploreConcave: options.exploreConcave ?? true,
+    curveTolerance: options.curveTolerance ?? 0.3,
+    populationSize: 16,
     mutationRate: 10,
     spacing: 0,
-    exploreConcave: true,
     workerUrl,
   });
   nest.setBin(binElement);
@@ -177,13 +163,11 @@ export async function packWithSvgNest(
     let bestEfficiency = Number.NEGATIVE_INFINITY;
     let settled = false;
     let timeout: number | null = null;
-    let improvementTimeout: number | null = null;
 
     const finish = (error?: Error) => {
       if (settled) return;
       settled = true;
       if (timeout !== null) window.clearTimeout(timeout);
-      if (improvementTimeout !== null) window.clearTimeout(improvementTimeout);
       nest.stop();
 
       if (error) {
@@ -204,19 +188,9 @@ export async function packWithSvgNest(
     try {
       const started = nest.start(
         () => {},
-        (svgList, efficiency, placedCount, totalCount) => {
+        (svgList, efficiency) => {
           if (!svgList?.[0]) return;
-          const candidate = extractPlacedItems(svgList[0], items, options);
-          debugTrialCount += 1;
-          debugTrials.push({
-            sequence: debugTrialCount,
-            efficiency,
-            placedCount,
-            totalCount,
-            placed: candidate,
-          });
-          if (debugTrials.length > maximumDebugTrials) debugTrials.shift();
-          publishDebug();
+          const candidate = extractPlacedItems(svgList[0], items, options, inputOffsets);
           if (
             bestPlaced === null ||
             candidate.length > bestPlaced.length ||
@@ -224,13 +198,10 @@ export async function packWithSvgNest(
           ) {
             bestPlaced = candidate;
             bestEfficiency = efficiency;
-            if (improvementTimeout !== null) window.clearTimeout(improvementTimeout);
-            improvementTimeout = window.setTimeout(() => finish(), improvementWaitMs);
           }
           if (candidate.length === items.length) finish();
         },
       );
-      publishDebug();
       if (!started) finish(new Error("SVGNest could not start the nesting search."));
     } catch (error) {
       finish(error instanceof Error ? error : new Error(String(error)));

@@ -2,6 +2,22 @@ import ClipperLib from "clipper-lib";
 
 export type Point = { x: number; y: number };
 
+export function polygonBoundsArea(points: Point[]) {
+  if (points.length < 3) return 0;
+  let minX = points[0].x;
+  let maxX = minX;
+  let minY = points[0].y;
+  let maxY = minY;
+  for (let index = 1; index < points.length; index += 1) {
+    const point = points[index];
+    minX = Math.min(minX, point.x);
+    maxX = Math.max(maxX, point.x);
+    minY = Math.min(minY, point.y);
+    maxY = Math.max(maxY, point.y);
+  }
+  return (maxX - minX) * (maxY - minY);
+}
+
 function rotationComponents(rotation: number) {
   const radians = (rotation * Math.PI) / 180;
   const rawCosine = Math.cos(radians);
@@ -232,6 +248,17 @@ export type PackingItem = {
   shape?: Point[];
 };
 
+export function estimateAdditionalCopies(
+  availableArea: number,
+  existingFootprints: number[],
+  sourceFootprintArea: number,
+) {
+  if (!(sourceFootprintArea > 0)) return 1;
+  const occupiedArea = existingFootprints.reduce((total, area) => total + area, 0);
+  const remainingArea = Math.max(0, availableArea - occupiedArea);
+  return Math.max(1, Math.floor(remainingArea / sourceFootprintArea));
+}
+
 export type PackedItem = {
   id: string;
   width: number;
@@ -252,6 +279,9 @@ export type PackingOptions = {
   registrationLength: number;
   registrationSafety: number;
   rotationStepDegrees?: number;
+  rotations?: number;
+  exploreConcave?: boolean;
+  curveTolerance?: number;
 };
 
 type Rectangle = { x: number; y: number; width: number; height: number };

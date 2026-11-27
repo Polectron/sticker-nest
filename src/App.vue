@@ -30,13 +30,11 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
+import { packWithSvgNest } from "./svgnest-packer";
 import {
-  packWithSvgNest,
-  type NestDebugSnapshot,
-  type NestDebugTrial,
-} from "./svgnest-packer";
-import {
+  estimateAdditionalCopies as estimateCopyCount,
   offsetPolygon,
+  polygonBoundsArea,
   rotatedBounds,
   traceAlpha,
   type PackedItem,
@@ -141,7 +139,6 @@ const importErrorMessage = ref("");
 const importErrorHelp = ref("");
 const importFailedFiles = ref<string[]>([]);
 const exportGuideDialog = ref<HTMLDialogElement | null>(null);
-const nestingDebugDialog = ref<HTMLDialogElement | null>(null);
 const exportedContentSize = ref<{ widthMm: number; heightMm: number; unit: Unit } | null>(null);
 const paper = ref<Paper>("A4");
 const orientation = ref<Orientation>("portrait");
@@ -150,6 +147,9 @@ const registrationEnabled = ref(true);
 const registrationLength = ref(20);
 const registrationInset = ref(15.88);
 const offset = ref(2);
+const svgnestRotations = ref(72);
+const svgnestExploreConcave = ref(true);
+const svgnestCurveTolerance = ref(0.3);
 const aspectLocked = ref(true);
 const gesture = ref<Gesture | null>(null);
 const zoom = ref(1);
@@ -161,9 +161,6 @@ const busy = ref(false);
 const packing = ref(false);
 const exporting = ref(false);
 const nestingCount = ref(0);
-const nestingDebug = ref<NestDebugSnapshot | null>(null);
-const nestingDebugTab = ref<"input" | "trials">("input");
-const nestingDebugTrialIndex = ref(0);
 let traceTimer: number | null = null;
 
 const baseSize = computed(() => paperSizes[paper.value]);
@@ -225,17 +222,6 @@ const renderedPlacements = computed(() =>
         : null;
     })
     .filter((placement) => placement !== null),
-);
-const nestingDebugItemsById = computed(
-  () => new Map((nestingDebug.value?.items ?? []).map((item) => [item.id, item] as const)),
-);
-const currentNestingDebugTrial = computed<NestDebugTrial | null>(() => {
-  const trials = nestingDebug.value?.trials ?? [];
-  return trials[nestingDebugTrialIndex.value] ?? null;
-});
-const visibleNestingDebugItems = computed(() => nestingDebug.value?.items.slice(0, 20) ?? []);
-const hiddenNestingDebugItemCount = computed(
-  () => Math.max(0, (nestingDebug.value?.items.length ?? 0) - visibleNestingDebugItems.value.length),
 );
 const inputStep = computed(() => unitSteps[unit.value]);
 const minStickerSize = computed(() => 1 / unitFactors[unit.value]);
@@ -356,22 +342,11 @@ function packingShape(placement: Placement, asset: StickerAsset) {
   }));
 }
 
-function polygonArea(points: Point[]) {
-  if (points.length < 3) return 0;
-  let twiceArea = 0;
-  for (let index = 0; index < points.length; index += 1) {
-    const current = points[index];
-    const next = points[(index + 1) % points.length];
-    twiceArea += current.x * next.y - next.x * current.y;
-  }
-  return Math.abs(twiceArea) / 2;
-}
-
-function packingArea(placement: Placement) {
+function packingFootprintArea(placement: Placement) {
   const asset = assets.value.find((item) => item.id === placement.assetId);
   const shape = asset ? packingShape(placement, asset) : undefined;
   return shape && shape.length >= 3
-    ? polygonArea(shape)
+    ? polygonBoundsArea(shape)
     : placement.width * placement.height;
 }
 
@@ -387,10 +362,11 @@ function availablePackingArea() {
 }
 
 function estimateAdditionalCopies(source: Placement) {
-  const sourceArea = packingArea(source);
-  if (!(sourceArea > 0)) return 1;
-  const existingArea = placements.value.reduce((total, placement) => total + packingArea(placement), 0);
-  return Math.max(1, Math.ceil(Math.max(0, availablePackingArea() - existingArea) / sourceArea));
+  return estimateCopyCount(
+    availablePackingArea(),
+    placements.value.map(packingFootprintArea),
+    packingFootprintArea(source),
+  );
 }
 
 function getReservedZones(size = sheet.value) {
@@ -842,8 +818,40 @@ function setRegistrationInset(event: Event) {
   setBoundedMeasurement(event, 10, 84, registrationInset.value, (next) => (registrationInset.value = next));
 }
 
+function setNestRotations(event: Event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement)) return;
+  const entered = input.value.trim();
+  const number = Number(entered);
+  if (!entered || !Number.isFinite(number)) {
+    input.value = String(svgnestRotations.value);
+    return;
+  }
+  const next = Math.max(1, Math.min(360, Math.round(number)));
+  svgnestRotations.value = next;
+  input.value = String(next);
+}
+
+function setNestCurveTolerance(event: Event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement)) return;
+  const entered = input.value.trim();
+  const number = Number(entered);
+  if (!entered || !Number.isFinite(number)) {
+    input.value = String(svgnestCurveTolerance.value);
+    return;
+  }
+  const next = Number(Math.max(0.01, Math.min(10, number)).toFixed(2));
+  svgnestCurveTolerance.value = next;
+  input.value = String(next);
+}
+
 function updateRegistrationEnabled(value: boolean) {
   registrationEnabled.value = value;
+}
+
+function updateNestExploreConcave(value: boolean) {
+  svgnestExploreConcave.value = value;
 }
 
 function resizeHandles(placement: Placement) {
@@ -1171,6 +1179,9 @@ function packingSettingsKey(options: PackingOptions) {
     registrationEnabled: registrationEnabled.value,
     registrationInset: registrationInset.value,
     registrationLength: registrationLength.value,
+    svgnestRotations: svgnestRotations.value,
+    svgnestExploreConcave: svgnestExploreConcave.value,
+    svgnestCurveTolerance: svgnestCurveTolerance.value,
     options,
   });
 }
@@ -1185,7 +1196,9 @@ async function arrangePlacements(items: Placement[]) {
     registrationInset: registrationInset.value,
     registrationLength: registrationLength.value,
     registrationSafety: 4,
-    rotationStepDegrees: 5,
+    rotations: svgnestRotations.value,
+    exploreConcave: svgnestExploreConcave.value,
+    curveTolerance: svgnestCurveTolerance.value,
   };
   const packingItems = items.map((placement) => {
     const asset = assets.value.find((item) => item.id === placement.assetId);
@@ -1203,18 +1216,7 @@ async function arrangePlacements(items: Placement[]) {
   nestingCount.value = items.length;
   message.value = `Nesting ${items.length} placements…`;
   try {
-    nestingDebug.value = null;
-    nestingDebugTrialIndex.value = 0;
-    const packed = await packWithSvgNest(packingItems, options, (snapshot) => {
-      const wasFollowingLatest =
-        nestingDebugTrialIndex.value >= (nestingDebug.value?.trials.length ?? 0) - 1;
-      nestingDebug.value = snapshot;
-      if (wasFollowingLatest) {
-        nestingDebugTrialIndex.value = Math.max(0, snapshot.trials.length - 1);
-      } else {
-        nestingDebugTrialIndex.value = Math.min(nestingDebugTrialIndex.value, snapshot.trials.length - 1);
-      }
-    });
+    const packed = await packWithSvgNest(packingItems, options);
     if (
       !placementsMatch(placementsAtStart, placements.value) ||
       settingsAtStart !== packingSettingsKey(options)
@@ -1400,23 +1402,6 @@ function showPackingErrorDialog(title: string, detail: string) {
 
 function closePackingErrorDialog() {
   packingErrorDialog.value?.close();
-}
-
-function openNestingDebug() {
-  if (!nestingDebug.value) return;
-  nestingDebugTab.value = nestingDebug.value.trials.length > 0 ? "trials" : "input";
-  nestingDebugTrialIndex.value = Math.max(0, nestingDebug.value.trials.length - 1);
-  void nextTick(() => nestingDebugDialog.value?.showModal());
-}
-
-function closeNestingDebug() {
-  nestingDebugDialog.value?.close();
-}
-
-function nestingDebugTransform(placement: PackedItem) {
-  const item = nestingDebugItemsById.value.get(placement.id);
-  if (!item) return "";
-  return `translate(${placement.centerX} ${placement.centerY}) rotate(${placement.rotation}) translate(${-item.width / 2} ${-item.height / 2})`;
 }
 
 function openContextMenu(event: MouseEvent, placement: Placement) {
@@ -2027,14 +2012,6 @@ function closeExportGuide() {
             <Button variant="outline" class="button-muted" :disabled="busy" @click="fileInput?.click()">
               <UploadIcon :size="14" /> Import
             </Button>
-            <Button
-              v-if="nestingDebug"
-              variant="outline"
-              class="button-muted"
-              @click="openNestingDebug"
-            >
-              Nest debug
-            </Button>
             <Button class="button-primary" :disabled="busy || packing || placements.length === 0 || !allImagesTraced" @click="runNesting">
               <SparklesIcon :size="14" /> {{ packing ? "Nesting…" : "Auto arrange" }}
             </Button>
@@ -2287,7 +2264,7 @@ function closeExportGuide() {
               <strong>Registration marks</strong>
               <small>Reserve sheet corners for print alignment</small>
             </span>
-            <Switch :checked="registrationEnabled" @update:checked="updateRegistrationEnabled" />
+            <Switch :model-value="registrationEnabled" @update:model-value="updateRegistrationEnabled" />
           </div>
           <template v-if="registrationEnabled">
             <div class="field-row mark-fields">
@@ -2359,6 +2336,46 @@ function closeExportGuide() {
         <section class="settings-section">
           <p class="section-title"><LayersIcon :size="13" /> Arrangement</p>
           <p class="helper-text">Auto arrange nests traced cutline shapes and keeps the corner reservations clear.</p>
+          <details class="advanced-settings">
+            <summary>Advanced SVGNest settings</summary>
+            <label class="field">
+              <span>Part rotations</span>
+              <Input
+                type="number"
+                min="1"
+                max="360"
+                step="1"
+                :model-value="svgnestRotations"
+                :disabled="packing"
+                @change="setNestRotations"
+              />
+              <small class="helper-text">Number of orientations; 72 gives 5° steps.</small>
+            </label>
+            <label class="field">
+              <span>Curve tolerance <small>mm</small></span>
+              <Input
+                type="number"
+                min="0.01"
+                max="10"
+                step="0.01"
+                :model-value="svgnestCurveTolerance"
+                :disabled="packing"
+                @change="setNestCurveTolerance"
+              />
+              <small class="helper-text">Maximum outline simplification error, in mm.</small>
+            </label>
+            <div class="toggle-row">
+              <span class="toggle-copy">
+                <strong>Explore concave areas</strong>
+                <small>Can improve nesting in concavities, but may take longer.</small>
+              </span>
+              <Switch
+                :model-value="svgnestExploreConcave"
+                :disabled="packing"
+                @update:model-value="updateNestExploreConcave"
+              />
+            </div>
+          </details>
         </section>
 
         <div class="settings-footer">
@@ -2513,132 +2530,6 @@ function closeExportGuide() {
         </div>
       </form>
     </dialog>
-    <dialog
-      ref="nestingDebugDialog"
-      class="nest-debug-dialog"
-      aria-labelledby="nest-debug-title"
-      @click.self="closeNestingDebug"
-    >
-      <header class="nest-debug-header">
-        <div>
-          <h2 id="nest-debug-title">SVGNest diagnostics</h2>
-          <p v-if="nestingDebug">
-            {{ nestingDebug.sheetWidth.toFixed(1) }} × {{ nestingDebug.sheetHeight.toFixed(1) }} mm ·
-            {{ nestingDebug.items.length }} input shapes ·
-            {{ nestingDebug.trialCount }} captured trials
-          </p>
-        </div>
-        <button type="button" class="nest-debug-close" aria-label="Close diagnostics" @click="closeNestingDebug">×</button>
-      </header>
-      <div v-if="nestingDebug" class="nest-debug-content">
-        <div class="nest-debug-tabs">
-          <button
-            type="button"
-            :class="{ active: nestingDebugTab === 'input' }"
-            @click="nestingDebugTab = 'input'"
-          >
-            Input boundaries
-          </button>
-          <button
-            type="button"
-            :class="{ active: nestingDebugTab === 'trials' }"
-            :disabled="nestingDebug.trials.length === 0"
-            @click="nestingDebugTab = 'trials'"
-          >
-            Trial layouts ({{ nestingDebug.trialCount }})
-          </button>
-        </div>
-        <div class="nest-debug-workspace">
-          <div class="nest-debug-sheet">
-            <svg
-              :viewBox="`0 0 ${nestingDebug.sheetWidth} ${nestingDebug.sheetHeight}`"
-              role="img"
-              :aria-label="nestingDebugTab === 'input' ? 'SVGNest input sheet boundary' : 'SVGNest candidate layout'"
-            >
-              <rect
-                width="100%"
-                height="100%"
-                fill="#e9edf2"
-                stroke="#7d8794"
-                stroke-width="0.5"
-              />
-              <polygon
-                :points="nestingDebug.bin.map((point) => `${point.x},${point.y}`).join(' ')"
-                fill="#fff"
-                stroke="#6554e8"
-                stroke-width="0.7"
-              />
-              <path
-                v-if="nestingDebugTab === 'trials' && currentNestingDebugTrial"
-                v-for="candidate in currentNestingDebugTrial.placed"
-                :key="candidate.id"
-                :d="pathFor(nestingDebugItemsById.get(candidate.id)?.shape ?? [])"
-                :transform="nestingDebugTransform(candidate)"
-                fill="#f0446420"
-                stroke="#e54161"
-                stroke-width="0.55"
-                stroke-linejoin="round"
-              />
-            </svg>
-          </div>
-          <aside class="nest-debug-sidebar">
-            <template v-if="nestingDebugTab === 'input'">
-              <strong>Sheet boundary</strong>
-              <p>The purple polygon is the usable bin passed to SVGNest. Gray areas are outside it.</p>
-              <strong>Sticker boundaries</strong>
-              <div class="nest-debug-parts">
-                <div v-for="(item, index) in visibleNestingDebugItems" :key="item.id" class="nest-debug-part">
-                  <svg :viewBox="`0 0 ${item.width} ${item.height}`" aria-hidden="true">
-                    <path :d="pathFor(item.shape ?? [])" />
-                  </svg>
-                  <span>Part {{ index + 1 }} · {{ item.width.toFixed(1) }} × {{ item.height.toFixed(1) }} mm</span>
-                </div>
-              </div>
-              <p v-if="hiddenNestingDebugItemCount > 0">
-                {{ hiddenNestingDebugItemCount }} more input shapes omitted from this preview.
-              </p>
-            </template>
-            <template v-else-if="currentNestingDebugTrial">
-              <strong>Trial {{ currentNestingDebugTrial.sequence }} of {{ nestingDebug.trialCount }}</strong>
-              <p>
-                Placed {{ currentNestingDebugTrial.placedCount }} of {{ currentNestingDebugTrial.totalCount }} parts.
-                {{ (currentNestingDebugTrial.efficiency * 100).toFixed(2) }}% efficiency.
-              </p>
-              <div class="nest-debug-trial-controls">
-                <button
-                  type="button"
-                  :disabled="nestingDebugTrialIndex === 0"
-                  aria-label="Previous trial"
-                  @click="nestingDebugTrialIndex = Math.max(0, nestingDebugTrialIndex - 1)"
-                >
-                  Previous
-                </button>
-                <input
-                  v-model.number="nestingDebugTrialIndex"
-                  type="range"
-                  min="0"
-                  :max="nestingDebug.trials.length - 1"
-                  aria-label="Select nesting trial"
-                />
-                <button
-                  type="button"
-                  :disabled="nestingDebugTrialIndex >= nestingDebug.trials.length - 1"
-                  aria-label="Next trial"
-                  @click="nestingDebugTrialIndex = Math.min(nestingDebug.trials.length - 1, nestingDebugTrialIndex + 1)"
-                >
-                  Next
-                </button>
-              </div>
-            </template>
-            <p v-else class="nest-debug-empty">SVGNest has not produced a candidate layout yet.</p>
-          </aside>
-        </div>
-      </div>
-      <footer class="nest-debug-footer">
-        <span>{{ nestingDebug ? `${nestingDebug.trialCount} candidate layouts captured` : "" }}</span>
-        <Button class="button-primary" @click="closeNestingDebug">Close</Button>
-      </footer>
-    </dialog>
     <div
       v-if="packing"
       class="nesting-overlay"
@@ -2651,14 +2542,6 @@ function closeExportGuide() {
         <span class="nesting-spinner" aria-hidden="true" />
         <strong id="nesting-overlay-title">Finding the best layout</strong>
         <span>Evaluating {{ nestingCount }} sticker{{ nestingCount === 1 ? "" : "s" }}…</span>
-        <button
-          v-if="nestingDebug"
-          type="button"
-          class="nesting-debug-open"
-          @click.stop="openNestingDebug"
-        >
-          View live trials
-        </button>
       </div>
     </div>
   </div>

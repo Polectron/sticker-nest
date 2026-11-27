@@ -214,47 +214,17 @@ h2 { margin: 0; font: 700 15px Inter, sans-serif; letter-spacing: -.25px; }
 .nesting-card strong { font-size: 13px; }
 .nesting-card span:last-child { color: #858b97; font-size: 10px; }
 .nesting-spinner { width: 30px; height: 30px; border: 3px solid #eeedff; border-top-color: #6554e8; border-radius: 50%; animation: nesting-spin .8s linear infinite; }
-.nesting-debug-open { padding: 7px 10px; border: 1px solid #dedafc; border-radius: 6px; color: #5546cb; background: #f7f6ff; font: inherit; font-size: 10px; cursor: pointer; }
-.nest-debug-dialog { width: min(940px, calc(100vw - 32px)); max-width: 940px; max-height: min(88vh, 780px); margin: auto; padding: 0; overflow: hidden; border: 1px solid #e4e6ec; border-radius: 12px; color: #343842; background: #fff; box-shadow: 0 16px 48px #22263030; }
-.nest-debug-dialog::backdrop { background: #20232b88; }
-.nest-debug-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 18px 20px 13px; border-bottom: 1px solid #eceef2; }
-.nest-debug-header h2 { margin: 0; font-size: 15px; }
-.nest-debug-header p { margin: 5px 0 0; color: #858b97; font-size: 10px; }
-.nest-debug-close { width: 28px; height: 28px; border: 0; border-radius: 6px; color: #737987; background: #f3f4f6; font-size: 20px; cursor: pointer; }
-.nest-debug-content { padding: 12px 20px; }
-.nest-debug-tabs { display: flex; gap: 6px; margin-bottom: 10px; }
-.nest-debug-tabs button, .nest-debug-trial-controls button { padding: 6px 9px; border: 1px solid #e4e6ec; border-radius: 6px; color: #656b77; background: #fff; font-size: 10px; cursor: pointer; }
-.nest-debug-tabs button.active { border-color: #c9c3fa; color: #5546cb; background: #f4f2ff; }
-.nest-debug-tabs button:disabled, .nest-debug-trial-controls button:disabled { opacity: .45; cursor: default; }
-.nest-debug-workspace { display: grid; grid-template-columns: minmax(0, 1fr) 250px; gap: 14px; min-height: 340px; max-height: 58vh; }
-.nest-debug-sheet { display: grid; place-items: center; min-height: 0; overflow: auto; border: 1px solid #e4e6ec; border-radius: 8px; background: #f6f7f9; }
-.nest-debug-sheet svg { display: block; width: auto; max-width: 100%; height: auto; max-height: 56vh; aspect-ratio: auto; box-shadow: 0 2px 8px #25304720; }
-.nest-debug-sidebar { display: flex; flex-direction: column; gap: 9px; min-height: 0; overflow: auto; padding: 4px 2px; color: #555b66; font-size: 10px; }
-.nest-debug-sidebar > strong { color: #454a55; font-size: 11px; }
-.nest-debug-sidebar > p { margin: -5px 0 2px; color: #858b97; font-size: 10px; line-height: 1.5; }
-.nest-debug-parts { display: grid; gap: 7px; }
-.nest-debug-part { display: flex; align-items: center; gap: 8px; min-height: 34px; }
-.nest-debug-part svg { width: 48px; height: 32px; flex: none; padding: 3px; border: 1px solid #e4e6ec; border-radius: 4px; background: #fff; }
-.nest-debug-part path { fill: #f0446420; stroke: #e54161; stroke-width: 1; vector-effect: non-scaling-stroke; }
-.nest-debug-trial-controls { display: grid; grid-template-columns: auto minmax(40px, 1fr) auto; align-items: center; gap: 6px; }
-.nest-debug-trial-controls input { width: 100%; accent-color: #6554e8; }
-.nest-debug-empty { margin: 0; color: #858b97; font-size: 10px; }
-.nest-debug-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 20px; border-top: 1px solid #eceef2; }
-.nest-debug-footer > span { color: #858b97; font-size: 10px; }
 @keyframes nesting-spin { to { transform: rotate(360deg); } }
-@media (max-width: 700px) {
-  .nest-debug-content { padding: 10px 12px; }
-  .nest-debug-workspace { grid-template-columns: 1fr; max-height: 68vh; overflow: auto; }
-  .nest-debug-sheet { min-height: 260px; }
-  .nest-debug-sheet svg { max-height: 40vh; }
-  .nest-debug-sidebar { max-height: 180px; }
-}
 @media (prefers-reduced-motion: reduce) { .nesting-spinner { animation: none; } }
 
 .settings-heading { padding-bottom: 17px; }
 .settings-heading .eyebrow { margin-bottom: 5px; }
 .settings-section { padding: 15px 0 13px; border-top: 1px solid #eceef2; }
 .settings-section .field:last-child { margin-bottom: 0; }
+.advanced-settings { margin-top: 12px; padding-top: 11px; border-top: 1px solid #eceef2; }
+.advanced-settings summary { color: #656b77; font-size: 10px; font-weight: 700; cursor: pointer; }
+.advanced-settings[open] summary { margin-bottom: 12px; }
+.advanced-settings .field { margin-bottom: 10px; }
 .section-title { display: flex; align-items: center; gap: 6px; margin: 0 0 12px; color: #656b77; font-size: 10px; font-weight: 700; }
 .field-select { width: 100% !important; }
 .paper-dimensions { display: flex; justify-content: space-between; align-items: center; padding: 9px 10px; border-radius: 6px; background: #f7f7f9; color: #9196a1; font-size: 9px; }
