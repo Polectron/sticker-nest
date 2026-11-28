@@ -291,10 +291,10 @@ export function estimateAdditionalCopies(
   existingFootprints: number[],
   sourceFootprintArea: number,
 ) {
-  if (!(sourceFootprintArea > 0)) return 1;
+  if (!(sourceFootprintArea > 0)) return 0;
   const occupiedArea = existingFootprints.reduce((total, area) => total + area, 0);
   const remainingArea = Math.max(0, availableArea - occupiedArea);
-  return Math.max(1, Math.floor(remainingArea / sourceFootprintArea));
+  return Math.floor(remainingArea / sourceFootprintArea);
 }
 
 export type PackedItem = {

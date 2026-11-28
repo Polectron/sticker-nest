@@ -98,6 +98,10 @@ test("estimateAdditionalCopies subtracts mixed existing footprints and rounds do
   assert.equal(estimateAdditionalCopies(52_000, existingFootprints, 2_500), 4);
 });
 
+test("estimateAdditionalCopies returns zero when no additional copy fits", () => {
+  assert.equal(estimateAdditionalCopies(10_000, [9_000], 2_000), 0);
+});
+
 test("packItems rotates an item by 90 degrees when needed to fit", () => {
   const options = {
     sheetWidth: 100,

@@ -4,6 +4,10 @@ import { isSimple, makeCCW, quickDecomp, removeCollinearPoints, removeDuplicateP
 import type { PackingItem, PackingOptions, Point } from "./geometry";
 
 type PlanckItem = PackingItem & { shapes?: Point[][]; centerX?: number; centerY?: number };
+type PlanckSequenceResult = {
+  placed: Array<{ id: string; centerX: number; centerY: number; rotation: number }>;
+  failed: number;
+};
 type SimulationOptions = PackingOptions & {
   onFrame: (
     items: Array<{ id: string; centerX: number; centerY: number; rotation: number }>,
@@ -19,15 +23,22 @@ type SimulationOptions = PackingOptions & {
 const scale = 0.02; // 1 mm = 2 cm in the physics world.
 const clipScale = 100_000;
 const outlineToleranceMm = 0.35;
+const gravity = 9.8;
+const spawnDownwardVelocity = 2.5;
+const velocityIterations = 8;
+const positionIterations = 6;
 const vec = (x: number, y: number) => planck.Vec2(x * scale, y * scale);
 let activeRaf: number | null = null;
 let activeRun = 0;
 let activeFixedId: string | null = null;
 let collisionDebugEnabled = false;
 let activeWakeLoop: (() => void) | null = null;
+let activeWorld: planck.World | null = null;
 let activeContainerBody: planck.Body | null = null;
 let activeContainerCenter = { x: 0, y: 0 };
 let activeFixedLocalPose: { id: string; centerX: number; centerY: number; rotation: number } | null = null;
+let activeSimulationBodies: Array<{ id: string; body: planck.Body }> = [];
+let activeSequenceRestart: (() => Promise<PlanckSequenceResult>) | null = null;
 
 export function setPlanckCollisionDebug(enabled: boolean) {
   collisionDebugEnabled = enabled;
@@ -39,10 +50,13 @@ export function stopPlanckSimulation() {
   if (activeRaf !== null) cancelAnimationFrame(activeRaf);
   activeRaf = null;
   activeBodies.clear();
+  activeSimulationBodies = [];
   activeFixedId = null;
   activeWakeLoop = null;
+  activeWorld = null;
   activeContainerBody = null;
   activeFixedLocalPose = null;
+  activeSequenceRestart = null;
 }
 
 export function setPlanckFixedSticker(id: string | null, centerX?: number, centerY?: number, rotation?: number) {
@@ -65,6 +79,27 @@ export function setPlanckFixedSticker(id: string | null, centerX?: number, cente
     }
   }
   activeWakeLoop?.();
+}
+
+export function addPlanckSticker(item: PlanckItem) {
+  if (!activeWorld || !activeContainerBody) return false;
+  const bodyEntry = createStickerBody(
+    activeWorld,
+    activeContainerBody,
+    item,
+    activeSimulationBodies.length,
+    activeContainerCenter.x,
+    activeContainerCenter.y,
+    activeFixedId,
+    true,
+  );
+  activeSimulationBodies.push(bodyEntry);
+  activeWakeLoop?.();
+  return true;
+}
+
+export function restartPlanckSequence() {
+  return activeSequenceRestart?.() ?? null;
 }
 
 const activeBodies = new Map<string, planck.Body>();
@@ -171,12 +206,67 @@ function safePolygonFixture(piece: Point[]) {
   return shape;
 }
 
+function createStickerBody(
+  world: planck.World,
+  walls: planck.Body,
+  item: PlanckItem,
+  index: number,
+  centerX: number,
+  centerY: number,
+  fixedId: string | null,
+  applySpawnVelocity: boolean,
+) {
+  const containerAngle = walls.getAngle();
+  const body = world.createBody({
+    type: item.id === fixedId ? "static" : "dynamic",
+    position: walls.getWorldPoint(planck.Vec2(
+      ((item.centerX ?? centerX + ((index % 5) - 2) * 2) - centerX) * scale,
+      ((item.centerY ?? centerY + ((index % 7) - 3) * 2) - centerY) * scale,
+    )),
+    angle: containerAngle + ((item.rotation ?? 0) * Math.PI) / 180,
+    linearDamping: 0.12,
+    angularDamping: 0.12,
+    allowSleep: true,
+    bullet: true,
+  });
+  const sources = item.shapes?.length
+    ? item.shapes
+    : [item.shape && item.shape.length >= 3
+      ? item.shape
+      : [{ x: 0, y: 0 }, { x: item.width, y: 0 }, { x: item.width, y: item.height }, { x: 0, y: item.height }]];
+  for (const source of sources) {
+    const local = source.map((p) => ({ x: p.x - item.width / 2, y: p.y - item.height / 2 }));
+    const convexPieces = convexDecompose(local);
+    for (const piece of convexPieces) {
+      const shape = safePolygonFixture(piece);
+      if (!shape) continue;
+      body.createFixture(shape, {
+        density: 0.5,
+        friction: 0.08,
+        restitution: 0.03,
+      });
+    }
+  }
+  activeBodies.set(item.id, body);
+  if (item.id === fixedId || !applySpawnVelocity) {
+    body.setLinearVelocity(planck.Vec2(0, 0));
+    body.setAngularVelocity(0);
+  } else {
+    body.setLinearVelocity(planck.Vec2(
+      (Math.random() - 0.5) * 0.5,
+      spawnDownwardVelocity + (Math.random() - 0.5) * 0.1,
+    ));
+    body.setAngularVelocity((Math.random() - 0.5) * 0.7);
+  }
+  return { id: item.id, body };
+}
+
 export async function packWithPlanck(items: PlanckItem[], options: SimulationOptions) {
   stopPlanckSimulation();
   const runId = activeRun;
   activeBodies.clear();
   activeFixedId = options.fixedId ?? null;
-  const world = planck.World({ gravity: planck.Vec2(0, 9.8), allowSleep: true });
+  const world = planck.World({ gravity: planck.Vec2(0, gravity), allowSleep: true });
   const minX = options.margin;
   const minY = options.margin;
   const maxX = options.sheetWidth - options.margin;
@@ -185,6 +275,7 @@ export async function packWithPlanck(items: PlanckItem[], options: SimulationOpt
   const centerY = (minY + maxY) / 2;
   const startRotation = (options.initialContainerRotation ?? 0) * Math.PI / 180;
   const walls = world.createBody({ type: "kinematic", position: vec(centerX, centerY), angle: startRotation });
+  activeWorld = world;
   activeContainerBody = walls;
   activeContainerCenter = { x: centerX, y: centerY };
   const fixedItem = items.find((item) => item.id === activeFixedId);
@@ -201,7 +292,7 @@ export async function packWithPlanck(items: PlanckItem[], options: SimulationOpt
   // Use overlapping solid strips instead of zero-thickness edges. Fast or
   // rotating sticker fixtures can tunnel through edge chains during shaking.
   // The inside face of each strip stays exactly on the original margin.
-  const wallThickness = 5;
+  const wallThickness = 10;
   const halfWallThickness = wallThickness * scale / 2;
   const wallFixture = { friction: 0.08, restitution: 0.03 };
   walls.createFixture(
@@ -235,42 +326,8 @@ export async function packWithPlanck(items: PlanckItem[], options: SimulationOpt
     }
   }
 
-  const bodies = items.map((item, index) => {
-    const body = world.createBody({
-      type: item.id === options.fixedId ? "static" : "dynamic",
-      position: walls.getWorldPoint(planck.Vec2(
-        ((item.centerX ?? centerX + ((index % 5) - 2) * 2) - centerX) * scale,
-        ((item.centerY ?? centerY + ((index % 7) - 3) * 2) - centerY) * scale,
-      )),
-      angle: startRotation + ((item.rotation ?? 0) * Math.PI) / 180,
-      linearDamping: 0.12,
-      angularDamping: 0.12,
-      allowSleep: true,
-      bullet: true,
-    });
-    const sources = item.shapes?.length
-      ? item.shapes
-      : [item.shape && item.shape.length >= 3
-        ? item.shape
-        : [{ x: 0, y: 0 }, { x: item.width, y: 0 }, { x: item.width, y: item.height }, { x: 0, y: item.height }]];
-    for (const source of sources) {
-      const local = source.map((p) => ({ x: p.x - item.width / 2, y: p.y - item.height / 2 }));
-      const convexPieces = convexDecompose(local);
-      for (const piece of convexPieces) {
-        const shape = safePolygonFixture(piece);
-        if (!shape) continue;
-        body.createFixture(shape, {
-          density: 1,
-          friction: 0.08,
-          restitution: 0.03,
-        });
-      }
-    }
-    activeBodies.set(item.id, body);
-    body.setLinearVelocity(planck.Vec2((Math.random() - 0.5) * 0.5, (Math.random() - 0.5) * 0.5));
-    body.setAngularVelocity((Math.random() - 0.5) * 0.7);
-    return { id: item.id, body };
-  });
+  activeSimulationBodies = items.map((item, index) =>
+    createStickerBody(world, walls, item, index, centerX, centerY, options.fixedId ?? null, false));
 
   // Give the kinematic container short, ultrasonic-like linear shake bursts,
   // then leave gravity and sticker collisions running with the sheet still.
@@ -282,15 +339,17 @@ export async function packWithPlanck(items: PlanckItem[], options: SimulationOpt
   const burstPeriod = burstDuration + restDuration;
   const shakeDuration = burstPeriod * burstCount;
   const rotationSpeed = 0.6; // Twice the previous 0.3 rad/s container rotation.
-  const targetRotation = options.runSequence === false ? startRotation : startRotation + Math.PI;
-  const rotationDuration = (targetRotation - startRotation) / rotationSpeed;
-  const initialSequenceDuration = options.runSequence === false ? 0 : Math.max(shakeDuration, rotationDuration);
+  let sequenceEnabled = options.runSequence !== false;
+  let sequenceStartRotation = startRotation;
+  let targetRotation = sequenceEnabled ? startRotation + Math.PI : startRotation;
+  let rotationDuration = (targetRotation - sequenceStartRotation) / rotationSpeed;
+  let initialSequenceDuration = sequenceEnabled ? Math.max(shakeDuration, rotationDuration) : 0;
   let physicsAccumulator = 0;
   let simulationElapsed = 0;
-  let simulatedMotion = { rotation: startRotation * 180 / Math.PI, x: 0, y: 0 };
+  let simulatedMotion = { rotation: sequenceStartRotation * 180 / Math.PI, x: 0, y: 0 };
   let lastTime = performance.now();
   let resolveInitial: ((value: { placed: Array<{ id: string; centerX: number; centerY: number; rotation: number }>; failed: number }) => void) | null = null;
-  const initialSequence = new Promise<{ placed: Array<{ id: string; centerX: number; centerY: number; rotation: number }>; failed: number }>((resolve) => { resolveInitial = resolve; });
+  let initialSequence = new Promise<PlanckSequenceResult>((resolve) => { resolveInitial = resolve; });
   let initialResolved = false;
   let lastWallX = centerX;
   let lastWallY = centerY;
@@ -304,6 +363,22 @@ export async function packWithPlanck(items: PlanckItem[], options: SimulationOpt
   let cachedCollisionPolygons: Array<{ id: string; points: Point[]; radius: number; kind: "sticker" | "container" | "registration" }> = [];
   let framePending = false;
   let hasPublishedFrame = false;
+  activeSequenceRestart = () => {
+    sequenceEnabled = true;
+    sequenceStartRotation = walls.getAngle();
+    targetRotation = sequenceStartRotation + Math.PI;
+    rotationDuration = Math.PI / rotationSpeed;
+    initialSequenceDuration = Math.max(shakeDuration, rotationDuration);
+    physicsAccumulator = 0;
+    simulationElapsed = 0;
+    simulatedMotion = { rotation: sequenceStartRotation * 180 / Math.PI, x: 0, y: 0 };
+    lastTime = performance.now();
+    initialResolved = false;
+    initialSequence = new Promise<PlanckSequenceResult>((resolve) => { resolveInitial = resolve; });
+    for (const { body } of activeSimulationBodies) body.setAwake(true);
+    activeWakeLoop?.();
+    return initialSequence;
+  };
   const scheduleFrame = () => {
     if (runId !== activeRun || framePending) return;
     framePending = true;
@@ -315,14 +390,14 @@ export async function packWithPlanck(items: PlanckItem[], options: SimulationOpt
       if (runId !== activeRun) return;
       const dt = Math.min((now - lastTime) / 1000, 1 / 30);
       lastTime = now;
-      const sequenceRunning = options.runSequence !== false && simulationElapsed < initialSequenceDuration;
-      const hasAwakeBodies = bodies.some(({ body }) => body.isAwake());
+      const sequenceRunning = sequenceEnabled && simulationElapsed < initialSequenceDuration;
+      const hasAwakeBodies = activeSimulationBodies.some(({ body }) => body.isAwake());
       const shouldStepWorld = sequenceRunning || hasAwakeBodies;
       if (shouldStepWorld) physicsAccumulator += dt;
       else physicsAccumulator = 0;
       let stepped = false;
       while (shouldStepWorld) {
-        const highFrequencyMotion = options.runSequence !== false && simulationElapsed < initialSequenceDuration;
+        const highFrequencyMotion = sequenceEnabled && simulationElapsed < initialSequenceDuration;
         const stepDuration = highFrequencyMotion ? 1 / 120 : 1 / 60;
         if (physicsAccumulator + 1e-9 < stepDuration) break;
         physicsAccumulator -= stepDuration;
@@ -332,14 +407,14 @@ export async function packWithPlanck(items: PlanckItem[], options: SimulationOpt
         let canvasX = 0;
         let canvasY = 0;
         const angle = stepElapsed < rotationDuration
-          ? Math.min(startRotation + stepElapsed * rotationSpeed, targetRotation)
+          ? Math.min(sequenceStartRotation + stepElapsed * rotationSpeed, targetRotation)
           : targetRotation;
         const canvasRotation = angle * 180 / Math.PI;
         let velocityX = 0;
         let velocityY = 0;
         const burstIndex = Math.floor(stepElapsed / burstPeriod);
         const burstTime = stepElapsed - burstIndex * burstPeriod;
-        if (stepElapsed < initialSequenceDuration && burstIndex < burstCount && burstTime < burstDuration) {
+        if (sequenceEnabled && stepElapsed < initialSequenceDuration && burstIndex < burstCount && burstTime < burstDuration) {
           const phase = burstTime * shakeFrequency * Math.PI * 2;
           const displacement = shakeAmplitudeMm * Math.sin(phase);
           const velocity = shakeAmplitudeMm * shakeFrequency * Math.PI * 2 * Math.cos(phase);
@@ -384,14 +459,14 @@ export async function packWithPlanck(items: PlanckItem[], options: SimulationOpt
             );
           }
         }
-        world.step(stepDuration, 8, 3);
+        world.step(stepDuration, velocityIterations, positionIterations);
         simulatedMotion = { rotation: canvasRotation, x: canvasX, y: canvasY };
       }
       const sequenceFinished = !initialResolved
         && simulationElapsed >= initialSequenceDuration
-        && (stepped || bodies.length === 0);
+        && (stepped || activeSimulationBodies.length === 0);
       if (stepped && (now - lastStateAt >= 1000 / 30 || sequenceFinished)) {
-        cachedState = bodies.filter(({ id, body }) => id !== activeFixedId && body.getType() === "dynamic").map(({ id, body }) => {
+        cachedState = activeSimulationBodies.filter(({ id, body }) => id !== activeFixedId && body.getType() === "dynamic").map(({ id, body }) => {
           const localPosition = walls.getLocalPoint(body.getPosition());
           return {
             id,
@@ -429,7 +504,7 @@ export async function packWithPlanck(items: PlanckItem[], options: SimulationOpt
               radius: polygon.getRadius() / scale,
             }];
           }),
-          ...bodies.flatMap(({ id, body }) => {
+          ...activeSimulationBodies.flatMap(({ id, body }) => {
           const polygons: Array<{ id: string; points: Point[]; radius: number; kind: "sticker" | "registration" }> = [];
           for (let fixture = body.getFixtureList(); fixture; fixture = fixture.getNext()) {
             const shape = fixture.getShape();
@@ -454,8 +529,8 @@ export async function packWithPlanck(items: PlanckItem[], options: SimulationOpt
       }
       // Sleep settled worlds between frames. Selection wakes bodies, and the
       // next frame is requested by setPlanckFixedSticker or collision debug.
-      if ((options.runSequence !== false && simulationElapsed < initialSequenceDuration)
-        || bodies.some(({ body }) => body.isAwake())
+      if ((sequenceEnabled && simulationElapsed < initialSequenceDuration)
+        || activeSimulationBodies.some(({ body }) => body.isAwake())
         || collisionDebugEnabled
         || !hasPublishedFrame) scheduleFrame();
   };

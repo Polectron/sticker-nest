@@ -31,7 +31,7 @@ import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { packWithSvgNest } from "./svgnest-packer";
-import { packWithPlanck, setPlanckCollisionDebug, setPlanckFixedSticker, stopPlanckSimulation } from "./planck-packer";
+import { addPlanckSticker, packWithPlanck, restartPlanckSequence, setPlanckCollisionDebug, setPlanckFixedSticker, stopPlanckSimulation } from "./planck-packer";
 import {
   estimateAdditionalCopies as estimateCopyCount,
   convexHull,
@@ -116,6 +116,8 @@ const minZoom = 0.25;
 const maxZoom = 4;
 const maxHistoryEntries = 100;
 const pngExportDpi = 300;
+const planckSpawnZoneRatio = 0.4;
+const planckSpawnDelayMs = 600;
 
 const fileInput = ref<HTMLInputElement | null>(null);
 const sheetSvg = ref<SVGSVGElement | null>(null);
@@ -155,7 +157,7 @@ const svgnestExploreConcave = ref(true);
 const svgnestCurveTolerance = ref(0.3);
 const nestingEngine = ref<"svgnest" | "planck">("svgnest");
 const canvasMotion = ref({ rotation: 0, x: 0, y: 0 });
-const showPlanckCollisions = ref(true);
+const showPlanckCollisions = ref(false);
 const physicsCollisionPolygons = ref<Array<{ id: string; points: Point[]; radius: number; kind: "sticker" | "container" | "registration" }>>([]);
 const aspectLocked = ref(true);
 const gesture = ref<Gesture | null>(null);
@@ -166,6 +168,7 @@ const spaceDown = ref(false);
 const message = ref("Import PNG stickers to begin arranging your sheet.");
 const busy = ref(false);
 const packing = ref(false);
+const planckSelectionLocked = computed(() => packing.value && nestingEngine.value === "planck");
 const exporting = ref(false);
 const nestingCount = ref(0);
 let traceTimer: number | null = null;
@@ -214,6 +217,12 @@ const copyItems = computed(() =>
     return copies.length > 0 ? [{ asset, copies }] : [];
   }),
 );
+
+function syncCopyCountDraft(assetId: string) {
+  const count = placements.value.filter((placement) => placement.assetId === assetId).length;
+  copyCountDrafts.value[assetId] = String(count);
+}
+
 const renderedPlacements = computed(() =>
   [...placements.value]
     .sort((a, b) => Number(a.id === selectedPlacementId.value) - Number(b.id === selectedPlacementId.value))
@@ -249,6 +258,10 @@ watch(sheet, (size) => {
   refreshPlanckSimulation();
 });
 watch(selectedPlacementId, (id) => {
+  if (id !== null && planckSelectionLocked.value) {
+    selectedPlacementId.value = null;
+    return;
+  }
   const selected = placements.value.find((placement) => placement.id === id);
   setPlanckFixedSticker(
     id,
@@ -328,11 +341,11 @@ function clampPlacementPosition(
   y: number,
   size = sheet.value,
 ) {
-  const bounds = rotatedBounds(placement.width, placement.height, placement.rotation);
-  const minX = (bounds.width - placement.width) / 2;
-  const minY = (bounds.height - placement.height) / 2;
-  const maxX = size.width - (bounds.width + placement.width) / 2;
-  const maxY = size.height - (bounds.height + placement.height) / 2;
+  const bounds = placementContourOffsets(placement);
+  const minX = -bounds.minX;
+  const minY = -bounds.minY;
+  const maxX = size.width - bounds.maxX;
+  const maxY = size.height - bounds.maxY;
   return {
     x: maxX < minX ? (size.width - placement.width) / 2 : Math.max(minX, Math.min(maxX, x)),
     y: maxY < minY ? (size.height - placement.height) / 2 : Math.max(minY, Math.min(maxY, y)),
@@ -379,6 +392,86 @@ function packingShapes(placement: Placement, asset: StickerAsset) {
     x: placement.flipX ? placement.width - point.x : point.x,
     y: placement.flipY ? placement.height - point.y : point.y,
   })));
+}
+
+function placementContourOffsets(placement: Placement) {
+  const asset = assets.value.find((item) => item.id === placement.assetId);
+  const shapes = asset ? packingShapes(placement, asset) : undefined;
+  if (!shapes?.length) {
+    const bounds = rotatedBounds(placement.width, placement.height, placement.rotation);
+    return {
+      minX: (placement.width - bounds.width) / 2,
+      minY: (placement.height - bounds.height) / 2,
+      maxX: (placement.width + bounds.width) / 2,
+      maxY: (placement.height + bounds.height) / 2,
+    };
+  }
+
+  const centerX = placement.width / 2;
+  const centerY = placement.height / 2;
+  const points = shapes.flatMap((shape) => shape.map((point) => rotatePoint(point, centerX, centerY, placement.rotation)));
+  return {
+    minX: Math.min(...points.map((point) => point.x)),
+    minY: Math.min(...points.map((point) => point.y)),
+    maxX: Math.max(...points.map((point) => point.x)),
+    maxY: Math.max(...points.map((point) => point.y)),
+  };
+}
+
+function rotateSheetPoint(point: Point, angle: number) {
+  return rotatePoint(point, sheet.value.width / 2, sheet.value.height / 2, angle);
+}
+
+function placementFromDisplayedPosition(placement: Placement, x: number, y: number) {
+  const localCenter = rotateSheetPoint(
+    { x: x + placement.width / 2, y: y + placement.height / 2 },
+    -canvasMotion.value.rotation,
+  );
+  return {
+    ...placement,
+    x: localCenter.x - placement.width / 2,
+    y: localCenter.y - placement.height / 2,
+  };
+}
+
+function findPlanckSpawnPlacement(placement: Placement, existing: Placement[]) {
+  const contour = placementContourOffsets(placement);
+  const existingBounds = existing.map((item) => {
+    const itemContour = placementContourOffsets(item);
+    return {
+      x: item.x + itemContour.minX,
+      y: item.y + itemContour.minY,
+      width: itemContour.maxX - itemContour.minX,
+      height: itemContour.maxY - itemContour.minY,
+    };
+  });
+  const spawnZoneBottom = marginMm + Math.min(
+    sheet.value.height - marginMm * 2,
+    sheet.value.height * planckSpawnZoneRatio,
+  );
+  const minX = marginMm - contour.minX;
+  const maxX = sheet.value.width - marginMm - contour.maxX;
+  const minY = marginMm - contour.minY;
+  const maxY = spawnZoneBottom - contour.maxY;
+  if (maxX < minX || maxY < minY) return null;
+
+  const reservedZones = getReservedZones();
+  const step = 5;
+  for (let y = minY; y <= maxY + 0.001; y += step) {
+    for (let x = minX; x <= maxX + 0.001; x += step) {
+      const candidate = placementFromDisplayedPosition(placement, x, y);
+      const bounds = {
+        x: candidate.x + contour.minX,
+        y: candidate.y + contour.minY,
+        width: contour.maxX - contour.minX,
+        height: contour.maxY - contour.minY,
+      };
+      if (reservedZones.some((zone) => intersects(bounds, zone))) continue;
+      if (existingBounds.some((item) => intersects(bounds, item))) continue;
+      return candidate;
+    }
+  }
+  return null;
 }
 
 function packingFootprintArea(placement: Placement) {
@@ -607,7 +700,7 @@ async function placeImportedAssets(additions: StickerAsset[]) {
     const result = await arrangeAdditions(requested);
     if (!result.placements || result.added.length === 0) {
       const detail = result.existingFit
-        ? "The nesting search could not find a position for any of the imported images."
+        ? result.failureReason ?? "The nesting search could not find a position for any of the imported images."
         : "The nesting search could not place the imported images while preserving all existing stickers.";
       message.value = "Could not place the imported images; see the error details.";
       showImportErrorDialog(
@@ -618,7 +711,7 @@ async function placeImportedAssets(additions: StickerAsset[]) {
       return;
     }
     setPlacements(result.placements);
-    selectedPlacementId.value = result.added.at(-1)?.id ?? null;
+    selectedPlacementId.value = null;
     const placedAssets = new Set(result.added.map((placement) => placement.assetId));
     const failedAssets = additions.filter((asset) => !placedAssets.has(asset.id));
     const untraced = additions.filter((asset) => !asset.trace && placedAssets.has(asset.id)).length;
@@ -632,7 +725,7 @@ async function placeImportedAssets(additions: StickerAsset[]) {
       showImportErrorDialog(
         "The nesting search could not find positions for these images.",
         failedAssets,
-        "Each import starts at 50 mm wide; its height follows the PNG's aspect ratio. Registration-mark reservations and the packer's heuristic search can rule out a placement even when gaps appear open. Try resizing the images, changing the sheet, or adjusting the reserved areas.",
+        result.failureReason ?? "Each import starts at 50 mm wide; its height follows the PNG's aspect ratio. Registration-mark reservations and the packer's heuristic search can rule out a placement even when gaps appear open. Try resizing the images, changing the sheet, or adjusting the reserved areas.",
       );
     }
   } catch (error) {
@@ -782,7 +875,11 @@ function updatePlacement(id: string, patch: Partial<Placement>, recordUndo = tru
   const sharedShapeChanged = sizeChanged || flipXChanged || flipYChanged;
   const shapeChanged = sharedShapeChanged;
   const next = placements.value.map((placement) => {
-    if (placement.id === id) return { ...placement, ...patch };
+    if (placement.id === id) {
+      const updated = { ...placement, ...patch };
+      const position = clampPlacementPosition(updated, updated.x, updated.y);
+      return { ...updated, ...position };
+    }
     if (sharedShapeChanged && placement.assetId === source.assetId) {
       const resized = {
         ...placement,
@@ -990,6 +1087,7 @@ function startPan(event: PointerEvent) {
 }
 
 function handleCanvasPointerDown(event: PointerEvent) {
+  if (planckSelectionLocked.value) return;
   if (spaceDown.value || event.button === 1) {
     startPan(event);
     return;
@@ -1029,6 +1127,7 @@ function resetView() {
 }
 
 function startMove(event: PointerEvent, placement: Placement) {
+  if (planckSelectionLocked.value) return;
   if (spaceDown.value || event.button === 1) {
     startPan(event);
     return;
@@ -1049,6 +1148,7 @@ function startMove(event: PointerEvent, placement: Placement) {
 }
 
 function startResize(event: PointerEvent, placement: Placement, handle: ResizeHandle) {
+  if (planckSelectionLocked.value) return;
   if (spaceDown.value) {
     startPan(event);
     return;
@@ -1084,6 +1184,7 @@ function startResize(event: PointerEvent, placement: Placement, handle: ResizeHa
 }
 
 function startRotate(event: PointerEvent, placement: Placement) {
+  if (planckSelectionLocked.value) return;
   if (spaceDown.value || event.button !== 0) return;
   event.preventDefault();
   event.stopPropagation();
@@ -1253,6 +1354,13 @@ function packingSettingsKey(options: PackingOptions) {
 function planckItemsFor(items: Placement[]) {
   return items.map((placement) => {
     const asset = assets.value.find((item) => item.id === placement.assetId);
+    const tracedShapes = asset ? packingShapes(placement, asset) : undefined;
+    // Planck only needs a conservative collision proxy. One convex hull per
+    // traced blob avoids decomposing every cutline into many fixtures while
+    // keeping disconnected blobs separate.
+    const physicsShapes = tracedShapes
+      ?.map((shape) => convexHull(shape))
+      .filter((shape) => shape.length >= 3);
     return {
       id: placement.id,
       width: placement.width,
@@ -1260,12 +1368,16 @@ function planckItemsFor(items: Placement[]) {
       rotation: placement.rotation,
       centerX: placement.x + placement.width / 2,
       centerY: placement.y + placement.height / 2,
-      shapes: asset ? packingShapes(placement, asset) : undefined,
+      shapes: physicsShapes?.length ? physicsShapes : undefined,
     };
   });
 }
 
 function startPlanckSimulation(items: Placement[], runSequence: boolean) {
+  if (runSequence) {
+    const existingSequence = restartPlanckSequence();
+    if (existingSequence) return existingSequence;
+  }
   const options: PackingOptions = {
     sheetWidth: sheet.value.width,
     sheetHeight: sheet.value.height,
@@ -1275,13 +1387,13 @@ function startPlanckSimulation(items: Placement[], runSequence: boolean) {
     registrationLength: registrationLength.value,
     registrationSafety: 4,
   };
-  const initialContainerRotation = runSequence ? 0 : canvasMotion.value.rotation;
+  const initialContainerRotation = canvasMotion.value.rotation;
   canvasMotion.value = { rotation: initialContainerRotation, x: 0, y: 0 };
   let lastPublishedState: Array<{ id: string; centerX: number; centerY: number; rotation: number }> | null = null;
   let lastPlacementUpdateAt = -Infinity;
   return packWithPlanck(planckItemsFor(items), {
     ...options,
-    fixedId: selectedPlacementId.value,
+    fixedId: packing.value ? null : selectedPlacementId.value,
     runSequence,
     initialContainerRotation,
     onFrame: (state, motion, collisionPolygons, frameTime) => {
@@ -1395,24 +1507,46 @@ async function arrangeAdditions(additions: Placement[]): Promise<{
   placements: Placement[] | null;
   added: Placement[];
   existingFit: boolean;
+  failureReason?: string;
 }> {
   const originals = placements.value;
+  selectedPlacementId.value = null;
   if (nestingEngine.value === "planck") {
-    const additionsAtCenter = additions.map((placement) => {
-      const safeX = Math.max(marginMm + placement.width / 2, Math.min(sheet.value.width - marginMm - placement.width / 2, sheet.value.width / 2));
-      const safeY = Math.max(marginMm + placement.height / 2, Math.min(sheet.value.height - marginMm - placement.height / 2, sheet.value.height / 2));
-      const spreadX = Math.max(0, Math.min(sheet.value.width * 0.2, safeX - marginMm - placement.width / 2, sheet.value.width - marginMm - placement.width / 2 - safeX));
-      const spreadY = Math.max(0, Math.min(sheet.value.height * 0.2, safeY - marginMm - placement.height / 2, sheet.value.height - marginMm - placement.height / 2 - safeY));
-      return {
-        ...placement,
-        x: safeX + (Math.random() * 2 - 1) * spreadX - placement.width / 2,
-        y: safeY + (Math.random() * 2 - 1) * spreadY - placement.height / 2,
-      };
-    });
-    const combined = [...originals, ...additionsAtCenter];
-    setPlacements(combined);
-    await startPlanckSimulation(combined, false);
-    return { placements: placements.value, added: additionsAtCenter, existingFit: true };
+    const wasPacking = packing.value;
+    packing.value = true;
+    nestingCount.value = additions.length;
+    message.value = `Adding ${additions.length} ${additions.length === 1 ? "sticker" : "stickers"} sequentially…`;
+    try {
+      const additionsAtTop: Placement[] = [];
+      let spawnCheckPlacements = [...originals];
+      for (const placement of additions) {
+        if (additionsAtTop.length > 0) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, planckSpawnDelayMs));
+          spawnCheckPlacements = placements.value;
+        }
+        const spawned = findPlanckSpawnPlacement(placement, spawnCheckPlacements);
+        if (!spawned) break;
+        additionsAtTop.push(spawned);
+        spawnCheckPlacements = [...spawnCheckPlacements, spawned];
+        setPlacements(spawnCheckPlacements);
+        syncCopyCountDraft(spawned.assetId);
+        addPlanckSticker(planckItemsFor([spawned])[0]);
+      }
+      if (additionsAtTop.length === 0) {
+        return {
+          placements: null,
+          added: [],
+          existingFit: true,
+          failureReason: "There is no room in the top drop zone for this sticker.",
+        };
+      }
+      const failureReason = additionsAtTop.length < additions.length
+        ? `Only ${additionsAtTop.length} of ${additions.length} sticker${additions.length === 1 ? "" : "s"} fit in the top drop zone; ${additions.length - additionsAtTop.length} could not be added because there was no space available.`
+        : undefined;
+      return { placements: placements.value, added: additionsAtTop, existingFit: true, failureReason };
+    } finally {
+      packing.value = wasPacking;
+    }
   }
   const arrangement = await arrangePlacements([...originals, ...additions]);
   const existingFit = originals.every((placement) => arrangement.placedIds.has(placement.id));
@@ -1452,11 +1586,12 @@ async function pastePlacement(source: Placement | null) {
     return false;
   }
   if (!result.placements || result.added.length === 0) {
-    showPackingErrorDialog("Could not add a copy", explainPackingFailure(result.existingFit));
+    showPackingErrorDialog("Could not add a copy", result.failureReason ?? explainPackingFailure(result.existingFit));
     return false;
   }
   setPlacements(result.placements);
-  selectedPlacementId.value = result.added[0].id;
+  syncCopyCountDraft(source.assetId);
+  selectedPlacementId.value = null;
   return true;
 }
 
@@ -1497,7 +1632,8 @@ async function confirmDuplicateCopies() {
   }
   if (result.placements && result.added.length > 0) {
     setPlacements(result.placements);
-    selectedPlacementId.value = result.added.at(-1)!.id;
+    syncCopyCountDraft(source.assetId);
+    selectedPlacementId.value = null;
   }
   const added = result.added.length;
   if (added === duplicateCount.value) {
@@ -1505,8 +1641,8 @@ async function confirmDuplicateCopies() {
     return;
   }
   const detail = added > 0
-    ? `Added ${added} of ${duplicateCount.value} requested copies. ${explainPackingFailure(result.existingFit)}`
-    : explainPackingFailure(result.existingFit);
+    ? `Added ${added} of ${duplicateCount.value} requested copies. ${result.failureReason ?? explainPackingFailure(result.existingFit)}`
+    : result.failureReason ?? explainPackingFailure(result.existingFit);
   showPackingErrorDialog(added > 0 ? "Only some copies fit" : "Could not duplicate", detail);
 }
 
@@ -1536,18 +1672,24 @@ async function fillRemainingSpace() {
   }
   if (result?.placements && result.added.length > 0) {
     setPlacements(result.placements);
-    selectedPlacementId.value = result.added.at(-1)!.id;
+    syncCopyCountDraft(source.assetId);
+    selectedPlacementId.value = null;
     const retryMessage = attemptsMade > 1
       ? ` after ${attemptsMade - 1} ${attemptsMade === 2 ? "retry" : "retries"}`
       : "";
     message.value = `Filled the remaining space with ${result.added.length} ${result.added.length === 1 ? "copy" : "copies"}${retryMessage}.`;
+    if (result.failureReason) {
+      showPackingErrorDialog("Only some stickers fit", result.failureReason);
+    }
     return;
   }
   const reduction = attemptsMade - 1;
   const attemptLabel = `${attemptsMade} ${attemptsMade === 1 ? "attempt" : "attempts"}`;
   const errorMessage = result?.existingFit === false
     ? `The packer could not preserve all existing stickers after ${attemptLabel}.`
-    : `The packer could not add any copies after ${attemptLabel}${reduction > 0
+    : result?.failureReason
+      ? `${result.failureReason} Tried ${attemptLabel}.`
+      : `The packer could not add any copies after ${attemptLabel}${reduction > 0
       ? `, trying batches up to ${reduction} ${reduction === 1 ? "copy" : "copies"} smaller`
       : ""}.`;
   showPackingErrorDialog("Could not fill remaining space", errorMessage);
@@ -1572,6 +1714,7 @@ function closePackingErrorDialog() {
 }
 
 function openContextMenu(event: MouseEvent, placement: Placement) {
+  if (planckSelectionLocked.value) return;
   event.preventDefault();
   selectedPlacementId.value = placement.id;
   activeSubmenu.value = null;
@@ -1630,6 +1773,7 @@ function deleteSelected() {
 }
 
 function selectCopies(assetId: string) {
+  if (planckSelectionLocked.value) return;
   selectedPlacementId.value = placements.value.find((placement) => placement.assetId === assetId)?.id ?? null;
 }
 
@@ -1668,11 +1812,11 @@ async function updateCopiesCount(assetId: string, count: number) {
   try {
     const result = await arrangeCopies(copies[0], count - copies.length);
     if (!result.placements || result.added.length === 0) {
-      showPackingErrorDialog("Could not update copy count", explainPackingFailure(result.existingFit));
+      showPackingErrorDialog("Could not update copy count", result.failureReason ?? explainPackingFailure(result.existingFit));
       return;
     }
     setPlacements(result.placements);
-    selectedPlacementId.value = result.added.at(-1)?.id ?? selectedPlacementId.value;
+    selectedPlacementId.value = null;
     const total = copies.length + result.added.length;
     if (total === count) {
       message.value = `Updated this image to ${total} copies.`;
@@ -1680,7 +1824,7 @@ async function updateCopiesCount(assetId: string, count: number) {
     }
     showPackingErrorDialog(
       "Only some copies fit",
-      `Placed ${total} of ${count} requested copies. ${explainPackingFailure(result.existingFit)}`,
+      `Placed ${total} of ${count} requested copies. ${result.failureReason ?? explainPackingFailure(result.existingFit)}`,
     );
   } catch (error) {
     const detail = error instanceof Error ? error.message : "The nesting search failed unexpectedly.";
@@ -1787,6 +1931,10 @@ async function runNesting() {
     return;
   }
   try {
+    if (nestingEngine.value === "planck") {
+      selectedPlacementId.value = null;
+      closeContextMenu();
+    }
     const itemCount = placements.value.length;
     const arranged = await arrangePlacements(placements.value);
     setPlacements(arranged.placements);
@@ -1996,7 +2144,74 @@ function closeExportGuide() {
         <span class="brand-mark">S</span>
         <span>sticker<span class="brand-light">nest</span></span>
       </a>
-      <div class="topbar-status"><span class="status-dot" /> Local workspace</div>
+      <details class="topbar-menu">
+        <summary class="topbar-menu-trigger" :aria-disabled="packing">
+          <LayersIcon :size="14" />
+          <span>Nesting</span>
+          <span class="topbar-menu-value">{{ nestingEngine === "planck" ? "Planck" : "SVGNest" }}</span>
+        </summary>
+        <div class="topbar-menu-panel">
+          <p class="topbar-menu-title">Nesting engine</p>
+          <label class="field">
+            <span>Engine</span>
+            <NativeSelect v-model="nestingEngine" class="field-select" :disabled="packing">
+              <option value="svgnest">Classic · SVGNest</option>
+              <option value="planck">Experiment · Planck.js physics</option>
+            </NativeSelect>
+          </label>
+          <p v-if="nestingEngine === 'planck'" class="helper-text">Stickers fall and settle under gravity. Auto arrange applies shake bursts to settle the sheet.</p>
+          <div v-if="nestingEngine === 'planck'" class="toggle-row">
+            <span class="toggle-copy">
+              <strong>Show collision fixtures</strong>
+              <small>Overlay the convex shapes Planck collides with.</small>
+            </span>
+            <Switch
+              :model-value="showPlanckCollisions"
+              @update:model-value="showPlanckCollisions = $event"
+            />
+          </div>
+          <details v-else class="advanced-settings">
+            <summary>Advanced SVGNest settings</summary>
+            <label class="field">
+              <span>Part rotations</span>
+              <Input
+                type="number"
+                min="1"
+                max="360"
+                step="1"
+                :model-value="svgnestRotations"
+                :disabled="packing"
+                @change="setNestRotations"
+              />
+              <small class="helper-text">Number of orientations; 72 gives 5° steps.</small>
+            </label>
+            <label class="field">
+              <span>Curve tolerance <small>mm</small></span>
+              <Input
+                type="number"
+                min="0.01"
+                max="10"
+                step="0.01"
+                :model-value="svgnestCurveTolerance"
+                :disabled="packing"
+                @change="setNestCurveTolerance"
+              />
+              <small class="helper-text">Maximum outline simplification error, in mm.</small>
+            </label>
+            <div class="toggle-row">
+              <span class="toggle-copy">
+                <strong>Explore concave areas</strong>
+                <small>Can improve nesting in concavities, but may take longer.</small>
+              </span>
+              <Switch
+                :model-value="svgnestExploreConcave"
+                :disabled="packing"
+                @update:model-value="updateNestExploreConcave"
+              />
+            </div>
+          </details>
+        </div>
+      </details>
       <div class="topbar-actions">
         <Button variant="outline" class="button-muted" :disabled="busy" @click="fileInput?.click()">
           <UploadIcon :size="15" />
@@ -2039,9 +2254,7 @@ function closeExportGuide() {
         <section class="selected-controls">
           <div class="section-heading">
             <p class="eyebrow">SELECTED IMAGE</p>
-            <span v-if="selectedAsset" class="selection-state" :class="{ 'is-traced': selectedAsset.trace }">
-              {{ selectedAsset.trace ? "Traced" : "Untraced" }}
-            </span>
+            
           </div>
           <template v-if="selectedPlacement && selectedAsset">
             <strong class="selected-name" :title="selectedAsset.name">{{ selectedAsset.name }}</strong>
@@ -2066,17 +2279,6 @@ function closeExportGuide() {
                   @update:model-value="setSelectedDimension('height', $event)"
                 />
               </label>
-              <label class="field rotation-field">
-                <span>Rotation <small>°</small></span>
-                <Input
-                  type="number"
-                  min="0"
-                  max="359.9"
-                  step="0.1"
-                  :model-value="selectedPlacement.rotation"
-                  @update:model-value="setSelectedRotation"
-                />
-              </label>
             </div>
             <div class="aspect-row">
               <span><component :is="aspectLocked ? LockKeyholeIcon : UnlockKeyholeIcon" :size="13" /> Lock aspect ratio</span>
@@ -2088,6 +2290,17 @@ function closeExportGuide() {
                 v-model="aspectLocked"
               />
             </div>
+            <label class="field rotation-field">
+              <span>Rotation <small>°</small></span>
+              <Input
+                type="number"
+                min="0"
+                max="359.9"
+                step="0.1"
+                :model-value="selectedPlacement.rotation"
+                @update:model-value="setSelectedRotation"
+              />
+            </label>
             <div class="edit-actions">
               <Button variant="outline" size="icon" title="Flip horizontally" aria-label="Flip horizontally" @click="updatePlacement(selectedPlacement.id, { flipX: !selectedPlacement.flipX })">
                 <FlipHorizontalIcon :size="15" />
@@ -2103,7 +2316,7 @@ function closeExportGuide() {
           </template>
           <div v-else class="selection-empty">
             <MousePointer2Icon :size="17" />
-            <p>Select an image on the sheet to edit its size, flips, and cutline.</p>
+            <p>Select an image on the sheet to edit it.</p>
           </div>
         </section>
 
@@ -2122,7 +2335,12 @@ function closeExportGuide() {
               class="copies-row"
               :class="{ 'is-selected': item.copies.some((copy) => copy.id === selectedPlacementId) }"
             >
-              <button type="button" class="copies-select" @click="selectCopies(item.asset.id)">
+              <button
+                type="button"
+                class="copies-select"
+                :disabled="planckSelectionLocked"
+                @click="selectCopies(item.asset.id)"
+              >
                 <span class="copy-index">{{ index + 1 }}</span>
                 <span class="asset-thumb" :class="{ 'is-untraced': !item.asset.trace }">
                   <img :src="item.asset.src" alt="" />
@@ -2139,6 +2357,7 @@ function closeExportGuide() {
                 min="1"
                 max="999"
                 step="1"
+                :disabled="planckSelectionLocked"
                 :value="copyCountDrafts[item.asset.id] ?? String(item.copies.length)"
                 @click.stop
                 @keydown.stop
@@ -2169,8 +2388,11 @@ function closeExportGuide() {
             <p class="eyebrow">SHEET PREVIEW</p>
             <h2>{{ paper }} <span class="heading-dim">{{ orientation }}</span></h2>
           </div>
+          <div v-if="selectedPlacement">
+            <span class="item-count">Estimated stickers slots left: </span>
+            {{ estimateAdditionalCopies(selectedPlacement) }}
+          </div>
           <div class="toolbar-actions">
-            <span class="item-count">{{ placements.length }} image{{ placements.length === 1 ? "" : "s" }}</span>
             <Button
               variant="outline"
               size="icon"
@@ -2414,8 +2636,7 @@ function closeExportGuide() {
 
       <aside class="settings-panel">
         <div class="settings-heading">
-          <p class="eyebrow">DOCUMENT</p>
-          <h2>Print &amp; cut</h2>
+          <h2>Print &amp; cut settings</h2>
         </div>
         <section class="settings-section">
           <p class="section-title"><RulerIcon :size="13" /> Paper &amp; units</p>
@@ -2526,74 +2747,8 @@ function closeExportGuide() {
           <p class="helper-text">New images are traced on import. The cutline offset applies to every image.</p>
         </section>
 
-        <section class="settings-section">
-          <p class="section-title"><LayersIcon :size="13" /> Arrangement</p>
-          <p class="helper-text">Choose how traced sticker shapes are arranged on the sheet.</p>
-          <label class="field">
-            <span>Nesting engine</span>
-            <NativeSelect v-model="nestingEngine" class="field-select" :disabled="packing">
-              <option value="svgnest">Classic · SVGNest</option>
-              <option value="planck">Experiment · Planck.js physics</option>
-            </NativeSelect>
-          </label>
-          <p v-if="nestingEngine === 'planck'" class="helper-text">Stickers fall and settle under gravity. Auto arrange turns the paper halfway, then keeps applying short, fast horizontal and vertical shake bursts; the selected sticker stays fixed for editing.</p>
-          <div v-if="nestingEngine === 'planck'" class="toggle-row">
-            <span class="toggle-copy">
-              <strong>Show collision fixtures</strong>
-              <small>Overlay the convex shapes Planck collides with.</small>
-            </span>
-            <Switch
-              :model-value="showPlanckCollisions"
-              @update:model-value="showPlanckCollisions = $event"
-            />
-          </div>
-          <details v-else class="advanced-settings">
-            <summary>Advanced SVGNest settings</summary>
-            <label class="field">
-              <span>Part rotations</span>
-              <Input
-                type="number"
-                min="1"
-                max="360"
-                step="1"
-                :model-value="svgnestRotations"
-                :disabled="packing"
-                @change="setNestRotations"
-              />
-              <small class="helper-text">Number of orientations; 72 gives 5° steps.</small>
-            </label>
-            <label class="field">
-              <span>Curve tolerance <small>mm</small></span>
-              <Input
-                type="number"
-                min="0.01"
-                max="10"
-                step="0.01"
-                :model-value="svgnestCurveTolerance"
-                :disabled="packing"
-                @change="setNestCurveTolerance"
-              />
-              <small class="helper-text">Maximum outline simplification error, in mm.</small>
-            </label>
-            <div class="toggle-row">
-              <span class="toggle-copy">
-                <strong>Explore concave areas</strong>
-                <small>Can improve nesting in concavities, but may take longer.</small>
-              </span>
-              <Switch
-                :model-value="svgnestExploreConcave"
-                :disabled="packing"
-                @update:model-value="updateNestExploreConcave"
-              />
-            </div>
-          </details>
-        </section>
-
         <div class="settings-footer">
           <div class="summary-line"><span><ImageIcon :size="13" /> Images on sheet</span><strong>{{ placements.length }}</strong></div>
-          <Button class="button-primary full-width" :disabled="busy || packing || placements.length === 0 || !allImagesTraced" @click="runNesting">
-            <SparklesIcon :size="15" /> {{ packing ? (nestingEngine === "planck" ? "Simulating…" : "Nesting…") : "Auto arrange" }}
-          </Button>
           <Button variant="outline" class="full-width" :disabled="busy || packing || exporting || placements.length === 0" @click="exportPng">
             <DownloadIcon :size="15" /> {{ exporting ? "Exporting…" : "Export PNG" }}
           </Button>
